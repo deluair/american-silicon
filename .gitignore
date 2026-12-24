@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+*.o
+*.dSYM/
+.DS_Store
+baselines/c/american_c
+baselines/c/american_c_simd
+*.tmp

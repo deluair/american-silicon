@@ -1,0 +1,102 @@
+{
+  "schema_version": 1,
+  "generated_utc": "2026-12-24T14:55:00Z",
+  "primary_sources": {
+    "fed_h15_fred": {
+      "series": [
+        "DGS3MO",
+        "DGS1",
+        "DGS2"
+      ],
+      "urls": [
+        "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS3MO",
+        "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS1",
+        "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS2",
+        "https://www.federalreserve.gov/datadownload/Output.aspx?rel=H15&series=bf17364827e38702b42a58cf8eaa3f78&lastobs=30&from=&to=&filetype=csv&label=include&layout=seriescolumn"
+      ],
+      "historical_match_date": "2013-06-24",
+      "latest_yield_date": "2026-12-22",
+      "latest_yields_pct": {
+        "3M": 4.45,
+        "1Y": 4.74,
+        "2Y": 4.85
+      }
+    },
+    "cran_rnd_spx": {
+      "package": "RND 1.2 (CRAN)",
+      "dataset": "sp500.2013.06.24",
+      "url": "https://cran.r-project.org/src/contrib/RND_1.2.tar.gz",
+      "spot_close": 1573.09,
+      "days_to_expiry": 53,
+      "n_chain_strikes": 173,
+      "implied_dividend_yield": 0.021163
+    },
+    "longstaff_schwartz_2001": {
+      "citation": "Longstaff, F. A., & Schwartz, E. S. (2001). Valuing American Options by Simulation: A Simple Least-Squares Approach. Review of Financial Studies, 14(1), 113-147, Table 1 (p. 127).",
+      "n_contracts": 20,
+      "note": "Table 1 FD column evaluates 50 exercise dates/year; continuous-exercise American puts dominate by +0.000 to +0.009."
+    }
+  },
+  "files": {
+    "data/raw/fred_DGS3MO.csv": {
+      "sha256": "b45a62313b3b25db5f3c9d9e6ed569153dc709f6076386bce990d1f28b4cdd8e",
+      "bytes": 187559
+    },
+    "data/raw/fred_DGS1.csv": {
+      "sha256": "ea7d478a5be20fb0aed4b347b343524d4b73e7c631750265c754de385aa3c46d",
+      "bytes": 269457
+    },
+    "data/raw/fred_DGS2.csv": {
+      "sha256": "6728ceac71db92ede79d8d12d5506700f80840b6e34bc5d53901dd4edce3b7bf",
+      "bytes": 210008
+    },
+    "data/raw/fed_h15_sample.csv": {
+      "sha256": "3703ab46532ea42759389eafaedefbfa2ef5d4063ec74a06e69bac1ad711d74f",
+      "bytes": 3959
+    },
+    "data/raw/RND_1.2.tar.gz": {
+      "sha256": "05b18330fbe734153a9e387402f16ee9242bc54ff12a0a7e20880dc2df5585e6",
+      "bytes": 45047
+    },
+    "data/fed_h15_yields.csv": {
+      "sha256": "01fbc3b217287b81b22d31e9dbdb9135b9516178e363ccd54bd235617056119f",
+      "bytes": 188
+    },
+    "data/spx_2013_06_24_chain.csv": {
+      "sha256": "dd982836f3570cbb60bc8ba3fd4f40f12ccf413bb2391fba3b339fcee5d86d7e",
+      "bytes": 16841
+    },
+    "data/ls2001_table1.csv": {
+      "sha256": "a34b7aa1383f16e8da9f1bcc864af33c27d1e009997d7fc2751dfc323785dbfd",
+      "bytes": 794
+    },
+    "data/spx_surface_200.csv": {
+      "sha256": "f4f1a50dd155718bb5f1131bea35803c0268ba52bce3f669187cba811eec7688",
+      "bytes": 14470
+    },
+    "data/ls2001_crr.bin": {
+      "sha256": "f2bdc96830f9a045f5776a8a711c9f62de47987601b9827b39827e9b851e3955",
+      "bytes": 1312
+    },
+    "data/ls2001_trinomial.bin": {
+      "sha256": "6755e3ba612cb8058b05fb393e557a5c2a3d018970432c037dd120f7a1681cd3",
+      "bytes": 1312
+    },
+    "data/ls2001_pde.bin": {
+      "sha256": "056629a8128785d44db08bed17b24402412a52ae22f26bd6a8dfae43705cd821",
+      "bytes": 1312
+    },
+    "data/surface200_crr.bin": {
+      "sha256": "be56d8f02ded59c5e3ac7fc3649c4517a47359a4bf8626dd6bb97eb017889598",
+      "bytes": 12832
+    },
+    "data/surface200_trinomial.bin": {
+      "sha256": "9fccbe183247c1af6dab067419c1695d6e731100e8fb7409408c532daaf46402",
+      "bytes": 12832
+    },
+    "data/surface200_pde.bin": {
+      "sha256": "70628bcdb083e1d4c798e2cea29ca2ae325c10cabf841258cf8fe33ebc6a0854",
+      "bytes": 12832
+    }
+  }
+}

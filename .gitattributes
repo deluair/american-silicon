@@ -1,0 +1,14 @@
+* text=auto eol=lf
+*.py text eol=lf
+*.c text eol=lf
+*.h text eol=lf
+*.sh text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.csv text eol=lf
+data/raw/* binary
+*.bin binary
+*.png binary
+*.jpg binary
+*.gz binary
+dist/american_arm64 binary
