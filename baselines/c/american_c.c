@@ -1,6 +1,6 @@
 /*
  * Scalar-C matched baseline for american-silicon.
- * Compile with: clang -O3 -fno-tree-vectorize -fno-slp-vectorize -Wall -Wextra -o baselines/c/american_c baselines/c/american_c.c -lm
+ * Compile with: clang -O3 -mcpu=native -fno-tree-vectorize -fno-slp-vectorize -Wall -Wextra -Werror -o baselines/c/american_c baselines/c/american_c.c -lm
  *
  * Implements the exact same binary I/O format, exit codes, aliasing guard,
  * timer boundaries, and algorithms (CRR Binomial, Trinomial, Crank-Nicolson PSOR,
@@ -24,14 +24,15 @@
 #define MAX_STEPS       16384u
 #define MAX_MSPACE      2048u
 
-#define EXIT_OK         0
-#define EXIT_ARGS       2
-#define EXIT_OPEN_IN    3
-#define EXIT_HEADER     4
-#define EXIT_NONFINITE  5
-#define EXIT_DOMAIN     6
-#define EXIT_ALIAS      7
-#define EXIT_OUTPUT     8
+#define EXIT_OK          0
+#define EXIT_ARGS        2
+#define EXIT_OPEN_IN     3
+#define EXIT_HEADER      4
+#define EXIT_NONFINITE   5
+#define EXIT_DOMAIN      6
+#define EXIT_ALIAS       7
+#define EXIT_OUTPUT      8
+#define EXIT_CONVERGENCE 9
 
 typedef struct {
     uint32_t magic;
@@ -84,6 +85,14 @@ static inline int is_finite_bits(double x) {
     return ((u & 0x7FF0000000000000ULL) != 0x7FF0000000000000ULL);
 }
 
+static inline int check_output_finite(const ResultOut *out) {
+    const double *vals = (const double *)out;
+    for (int i = 0; i < 24; i++) {
+        if (!is_finite_bits(vals[i])) return 0;
+    }
+    return 1;
+}
+
 static inline uint64_t read_timer_ticks(void) {
 #if defined(__aarch64__)
     uint64_t v;
@@ -112,8 +121,54 @@ static inline uint64_t ticks_to_ns(uint64_t ticks, uint64_t freq) {
     return sec * 1000000000ULL + (rem * 1000000000ULL) / freq;
 }
 
-static void solve_crr(const ContractIn *in, ResultOut *out, uint32_t N,
-                      double *V_am, double *V_eu, double *pay_even, double *pay_odd) {
+static inline double extract_boundary_interp(const double *V_am, const double *G,
+                                             const double *S_grid, uint32_t M, uint64_t opt) {
+    uint32_t i_star = 0;
+    if (opt == 0) {
+        for (uint32_t i = 1; i < M; i++) {
+            if (G[i] <= 0.0) break;
+            if (V_am[i] - G[i] <= 1e-10) i_star = i;
+        }
+        if (i_star == 0) return 0.0;
+        if (i_star + 2 <= M) {
+            double d1 = V_am[i_star + 1] - G[i_star + 1];
+            double d2 = V_am[i_star + 2] - G[i_star + 2];
+            double s1 = (d1 > 0.0) ? sqrt(d1) : 0.0;
+            double s2 = (d2 > 0.0) ? sqrt(d2) : 0.0;
+            double frac = 0.5;
+            if (s2 > s1) {
+                frac = 1.0 - s1 / (s2 - s1);
+                if (frac < 0.0) frac = 0.0;
+                if (frac > 1.0) frac = 1.0;
+            }
+            return S_grid[i_star] + frac * (S_grid[i_star + 1] - S_grid[i_star]);
+        }
+        return S_grid[i_star];
+    } else {
+        for (int32_t i = (int32_t)M - 1; i >= 1; i--) {
+            if (G[i] <= 0.0) break;
+            if (V_am[i] - G[i] <= 1e-10) i_star = (uint32_t)i;
+        }
+        if (i_star == 0) return 0.0;
+        if (i_star >= 2) {
+            double d1 = V_am[i_star - 1] - G[i_star - 1];
+            double d2 = V_am[i_star - 2] - G[i_star - 2];
+            double s1 = (d1 > 0.0) ? sqrt(d1) : 0.0;
+            double s2 = (d2 > 0.0) ? sqrt(d2) : 0.0;
+            double frac = 0.5;
+            if (s2 > s1) {
+                frac = 1.0 - s1 / (s2 - s1);
+                if (frac < 0.0) frac = 0.0;
+                if (frac > 1.0) frac = 1.0;
+            }
+            return S_grid[i_star] - frac * (S_grid[i_star] - S_grid[i_star - 1]);
+        }
+        return S_grid[i_star];
+    }
+}
+
+static int solve_crr(const ContractIn *in, ResultOut *out, uint32_t N,
+                     double *V_am, double *V_eu, double *pay_even, double *pay_odd) {
     double S0 = in->S0, K = in->K, r = in->r, q = in->q, sigma = in->sigma, T = in->T;
     uint64_t opt = in->option_type;
     double dt = T / (double)N;
@@ -122,6 +177,12 @@ static void solve_crr(const ContractIn *in, ResultOut *out, uint32_t N,
     double d = 1.0 / u;
     double disc = exp(-r * dt);
     double p = (exp((r - q) * dt) - d) / (u - d);
+    if (!is_finite_bits(p) || !is_finite_bits(disc) || !is_finite_bits(u) || !is_finite_bits(d)) {
+        return EXIT_NONFINITE;
+    }
+    if (p <= 0.0 || p >= 1.0) {
+        return EXIT_DOMAIN;
+    }
     double dp = disc * p;
     double dq = disc * (1.0 - p);
 
@@ -179,17 +240,18 @@ static void solve_crr(const ContractIn *in, ResultOut *out, uint32_t N,
     double slope_lo = (V21 - V20) / (S0 - S20);
     out->gamma = (slope_hi - slope_lo) / (0.5 * (S22 - S20));
     out->theta = (V21 - V_am[0]) / (2.0 * dt);
+    return EXIT_OK;
 }
 
-static void solve_trinomial(const ContractIn *in, ResultOut *out, uint32_t N,
-                            double *V_am, double *V_eu, double *payoff) {
+static int solve_trinomial(const ContractIn *in, ResultOut *out, uint32_t N,
+                           double *V_am, double *V_eu, double *payoff) {
     double S0 = in->S0, K = in->K, r = in->r, q = in->q, sigma = in->sigma, T = in->T;
     uint64_t opt = in->option_type;
     double dt = T / (double)N;
     double nu = r - q - 0.5 * sigma * sigma;
-    double dx_std = sigma * sqrt(3.0 * dt);
-    double dx_min = 2.0 * fabs(nu) * dt;
-    double dx = (dx_std > dx_min) ? dx_std : dx_min;
+    /* Exact Kamrad-Ritchken spacing dx = sigma * sqrt(3 * dt);
+     * yields pu, pm, pd in (0, 1) iff |nu| * sqrt(dt) < sqrt(2) * sigma. */
+    double dx = sigma * sqrt(3.0 * dt);
 
     double nu_dt = nu * dt;
     double a_term = (sigma * sigma * dt + nu_dt * nu_dt) / (dx * dx);
@@ -198,6 +260,13 @@ static void solve_trinomial(const ContractIn *in, ResultOut *out, uint32_t N,
     double pd = 0.5 * (a_term - b_term);
     double pm = 1.0 - pu - pd;
     double disc = exp(-r * dt);
+    if (!is_finite_bits(dx) || !is_finite_bits(pu) || !is_finite_bits(pm) ||
+        !is_finite_bits(pd) || !is_finite_bits(disc)) {
+        return EXIT_NONFINITE;
+    }
+    if (pu <= 0.0 || pu >= 1.0 || pm <= 0.0 || pm >= 1.0 || pd <= 0.0 || pd >= 1.0) {
+        return EXIT_DOMAIN;
+    }
     double dpd = disc * pd, dpm = disc * pm, dpu = disc * pu;
 
     uint32_t total = 2u * N;
@@ -236,12 +305,13 @@ static void solve_trinomial(const ContractIn *in, ResultOut *out, uint32_t N,
     out->delta = (V12 - V10) / (S_up - S_dn);
     out->gamma = ((V12 - V11) / (S_up - S0) - (V11 - V10) / (S0 - S_dn)) / (0.5 * (S_up - S_dn));
     out->theta = (V11 - V_am[0]) / dt;
+    return EXIT_OK;
 }
 
-static void solve_cn_psor(const ContractIn *in, ResultOut *out, uint32_t N, uint32_t M,
-                          uint32_t max_psor_iter, double *V_am, double *V_eu, double *G,
-                          double *S_grid, double *rhs_am, double *rhs_eu,
-                          double *c_prime, double *d_prime) {
+static int solve_cn_psor(const ContractIn *in, ResultOut *out, uint32_t N, uint32_t M,
+                         uint32_t max_psor_iter, double *V_am, double *V_eu, double *G,
+                         double *S_grid, double *rhs_am, double *rhs_eu,
+                         double *c_prime, double *d_prime) {
     double S0 = in->S0, K = in->K, r = in->r, q = in->q, sigma = in->sigma, T = in->T;
     uint64_t opt = in->option_type;
     double omega = in->omega;
@@ -251,6 +321,26 @@ static void solve_cn_psor(const ContractIn *in, ResultOut *out, uint32_t N, uint
     double L = 6.0 * sigma * sqrt(T) + fabs(r - q) * T + 0.5;
     double dx = 2.0 * L / (double)M;
     uint32_t i0 = M >> 1;
+
+    double sig2 = sigma * sigma;
+    double nu = r - q - 0.5 * sig2;
+    double alpha = 0.5 * sig2 / (dx * dx) - 0.5 * nu / dx;
+    double beta = -(sig2 / (dx * dx) + r);
+    double gamma_c = 0.5 * sig2 / (dx * dx) + 0.5 * nu / dx;
+
+    double a = -0.5 * dt * alpha;
+    double b = 1.0 - 0.5 * dt * beta;
+    double c = -0.5 * dt * gamma_c;
+    if (!is_finite_bits(dx) || !is_finite_bits(a) || !is_finite_bits(b) || !is_finite_bits(c)) {
+        return EXIT_NONFINITE;
+    }
+    /* Strict M-matrix / cell-Peclet (|nu|*dx <= sigma^2) and diagonal dominance check */
+    if (a > 0.0 || c > 0.0 || b <= 0.0 || (b + a + c) <= 0.0) {
+        return EXIT_DOMAIN;
+    }
+
+    double inv_b = 1.0 / b;
+    double neg_a = -a, two_minus_b = 2.0 - b, neg_c = -c;
 
     memset(out, 0, sizeof(*out));
 
@@ -264,18 +354,6 @@ static void solve_cn_psor(const ContractIn *in, ResultOut *out, uint32_t N, uint
         V_am[i] = g;
         V_eu[i] = g;
     }
-
-    double sig2 = sigma * sigma;
-    double nu = r - q - 0.5 * sig2;
-    double alpha = 0.5 * sig2 / (dx * dx) - 0.5 * nu / dx;
-    double beta = -(sig2 / (dx * dx) + r);
-    double gamma_c = 0.5 * sig2 / (dx * dx) + 0.5 * nu / dx;
-
-    double a = -0.5 * dt * alpha;
-    double b = 1.0 - 0.5 * dt * beta;
-    double c = -0.5 * dt * gamma_c;
-    double inv_b = 1.0 / b;
-    double neg_a = -a, two_minus_b = 2.0 - b, neg_c = -c;
 
     c_prime[1] = c / b;
     for (uint32_t i = 2; i < M; i++) {
@@ -314,30 +392,36 @@ static void solve_cn_psor(const ContractIn *in, ResultOut *out, uint32_t N, uint
         rhs_eu[1] -= a * V_eu[0];
         rhs_eu[M - 1] -= c * V_eu[M];
 
-        uint32_t it = 0;
-        for (; it < max_psor_iter; it++) {
+        int converged = 0;
+        for (uint32_t it = 0; it < max_psor_iter; it++) {
             double max_diff = 0.0;
             for (uint32_t i = 1; i < M; i++) {
                 double y = (rhs_am[i] - a * V_am[i - 1] - c * V_am[i + 1]) * inv_b;
                 double cand = V_am[i] + omega * (y - V_am[i]);
                 double v_new = (cand > G[i]) ? cand : G[i];
                 double diff = fabs(v_new - V_am[i]);
-                if (diff > max_diff) max_diff = diff;
+                if (!(diff <= max_diff)) max_diff = diff;
                 V_am[i] = v_new;
             }
+            if (!is_finite_bits(max_diff)) {
+                return EXIT_NONFINITE;
+            }
             if (max_diff < 1e-12) {
-                it++;
+                total_iters += (uint64_t)(it + 1u);
+                converged = 1;
                 break;
             }
         }
-        total_iters += it;
+        if (!converged) {
+            return EXIT_CONVERGENCE;
+        }
 
         for (uint32_t i = 1; i < M; i++) {
             double ri = (a * V_am[i - 1] + b * V_am[i] + c * V_am[i + 1] - rhs_am[i]) * inv_dt;
             double vi_gi = V_am[i] - G[i];
             double m = (vi_gi < ri) ? vi_gi : ri;
             double am = fabs(m);
-            if (am > max_comp_res) max_comp_res = am;
+            if (!(am <= max_comp_res)) max_comp_res = am;
         }
 
         d_prime[1] = rhs_eu[1] / b;
@@ -350,19 +434,7 @@ static void solve_cn_psor(const ContractIn *in, ResultOut *out, uint32_t N, uint
         }
 
         while (next_k >= 0 && n == (N - ((uint32_t)next_k * N) / 16u)) {
-            double bnd = 0.0;
-            if (opt == 0) {
-                for (uint32_t i = 1; i < M; i++) {
-                    if (G[i] <= 0.0) break;
-                    if (V_am[i] - G[i] <= 1e-7) bnd = S_grid[i];
-                }
-            } else {
-                for (int32_t i = (int32_t)M - 1; i >= 1; i--) {
-                    if (G[i] <= 0.0) break;
-                    if (V_am[i] - G[i] <= 1e-7) bnd = S_grid[i];
-                }
-            }
-            out->boundary[next_k] = bnd;
+            out->boundary[next_k] = extract_boundary_interp(V_am, G, S_grid, M, opt);
             next_k--;
         }
     }
@@ -376,6 +448,7 @@ static void solve_cn_psor(const ContractIn *in, ResultOut *out, uint32_t N, uint
     out->theta = (V_prev_center - V_am[i0]) / dt;
     out->comp_residual = max_comp_res;
     out->psor_iters_avg = (double)total_iters / (double)N;
+    return EXIT_OK;
 }
 
 int main(int argc, char **argv) {
@@ -399,7 +472,7 @@ int main(int argc, char **argv) {
     if ((uint64_t)in_st.st_size != expected_in) return EXIT_HEADER;
     if (hdr->mode > 3) return EXIT_DOMAIN;
     if (hdr->mode != 3) {
-        if (hdr->n_steps < 2 || hdr->n_steps > MAX_STEPS) return EXIT_DOMAIN;
+        if (hdr->n_steps < 3 || hdr->n_steps > MAX_STEPS) return EXIT_DOMAIN;
         if (hdr->mode == 2) {
             if (hdr->m_space < 4 || hdr->m_space > MAX_MSPACE || (hdr->m_space & 1u) != 0) return EXIT_DOMAIN;
             if (hdr->max_psor_iter == 0 || hdr->max_psor_iter > 10000) return EXIT_DOMAIN;
@@ -446,18 +519,21 @@ int main(int argc, char **argv) {
 
     uint64_t t0 = read_timer_ticks();
     for (uint32_t i = 0; i < hdr->n_contracts; i++) {
+        int rc = EXIT_OK;
         if (hdr->mode == 0) {
-            solve_crr(&recs[i], &outs[i], hdr->n_steps, buf0, buf1, buf2, buf3);
+            rc = solve_crr(&recs[i], &outs[i], hdr->n_steps, buf0, buf1, buf2, buf3);
         } else if (hdr->mode == 1) {
-            solve_trinomial(&recs[i], &outs[i], hdr->n_steps, buf0, buf1, buf2);
+            rc = solve_trinomial(&recs[i], &outs[i], hdr->n_steps, buf0, buf1, buf2);
         } else if (hdr->mode == 2) {
-            solve_cn_psor(&recs[i], &outs[i], hdr->n_steps, hdr->m_space, hdr->max_psor_iter,
-                          buf0, buf1, buf2, buf3, buf3 + 4096, buf3 + 8192, buf3 + 12288, buf3 + 16384);
+            rc = solve_cn_psor(&recs[i], &outs[i], hdr->n_steps, hdr->m_space, hdr->max_psor_iter,
+                               buf0, buf1, buf2, buf3, buf3 + 4096, buf3 + 8192, buf3 + 12288, buf3 + 16384);
         } else {
             memset(&outs[i], 0, sizeof(ResultOut));
             outs[i].am_price = exp(recs[i].S0);
             outs[i].eu_price = log(recs[i].K);
         }
+        if (rc != EXIT_OK) return rc;
+        if (!check_output_finite(&outs[i])) return EXIT_NONFINITE;
     }
     uint64_t t1 = read_timer_ticks();
     uint64_t freq = read_timer_freq();

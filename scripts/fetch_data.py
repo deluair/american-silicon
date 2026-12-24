@@ -2,20 +2,22 @@
 """
 Primary-source data fetcher, parser, and SHA-256 manifest verifier for american-silicon.
 
-Defaults to read-only `--verify` mode (offline, fail-closed on empty/mismatched manifest).
+Defaults to read-only `--verify` mode (offline, stdlib-only, fail-closed on missing,
+extra, or mismatched manifest entries).
 Use `--refresh` to download primary-source datasets from:
-  1. Federal Reserve H.15 / FRED Selected Interest Rates (DGS3MO, DGS1, DGS2)
+  1. Federal Reserve H.15 / FRED Selected Interest Rates (DGS3MO, H.15 6M RIFLGFCM06_N.B, DGS1, DGS2)
   2. CRAN `RND` v1.2 Cboe S&P 500 SPX Option Chain (`sp500.2013.06.24.rda`)
   3. Canonical Longstaff & Schwartz (2001, RFS, Vol. 14, No. 1, Table 1, p. 127)
      20-contract American Put benchmark specifications.
 
-Reviewer-2 Data Boundary:
+Data Boundary & Counterfactual Disclosure:
   Cboe restricts automated scraping of live SPY American option quotes.
-  Accordingly, we benchmark against (a) the published Longstaff-Schwartz (2001)
-  Table 1 benchmark grid and (b) real Federal Reserve H.15 Treasury yield curves
-  paired with real Cboe SPX strikes and market-implied volatilities from CRAN `RND`,
-  computing American early-exercise premia (V_Am - V_Eur), Greeks, and optimal
-  exercise boundaries across real market strikes, vols, and risk-free rates.
+  Accordingly, we validate against (a) the published Longstaff-Schwartz (2001)
+  Table 1 benchmark grid and (b) a hypothetical American-exercise counterfactual
+  pairing liquid Cboe SPX (European-style) 53-day implied volatilities and put-call-parity
+  dividend yield from CRAN `RND` (2013-06-24) with the latest published Federal Reserve
+  H.15 Constant Maturity Treasury curve (converted from semiannual bond-equivalent CMT
+  yields to continuous compounding via r = 2 * ln(1 + y_CMT / 2)).
 """
 
 from __future__ import annotations
@@ -30,11 +32,8 @@ import struct
 import sys
 import tarfile
 import urllib.request
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-
-import numpy as np
-from scipy.optimize import brentq
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = ROOT / "data"
@@ -42,6 +41,27 @@ RAW_DIR = DATA_DIR / "raw"
 MANIFEST_PATH = DATA_DIR / "manifest.json"
 
 MAGIC_IN = 0x4D415241  # "ARAM"
+
+# Exact 15-file immutable inventory required by fail-closed --verify
+REQUIRED_FILES = (
+    "data/raw/fred_DGS3MO.csv",
+    "data/raw/fred_DGS1.csv",
+    "data/raw/fred_DGS2.csv",
+    "data/raw/fed_h15_sample.csv",
+    "data/raw/RND_1.2.tar.gz",
+    "data/fed_h15_yields.csv",
+    "data/spx_2013_06_24_chain.csv",
+    "data/ls2001_table1.csv",
+    "data/spx_surface_200.csv",
+    "data/ls2001_crr.bin",
+    "data/ls2001_trinomial.bin",
+    "data/ls2001_pde.bin",
+    "data/surface200_crr.bin",
+    "data/surface200_trinomial.bin",
+    "data/surface200_pde.bin",
+)
+
+REQUIRED_SOURCE_KEYS = ("fed_h15_fred", "cran_rnd_spx", "longstaff_schwartz_2001")
 
 SOURCES = {
     "fred_DGS3MO.csv": "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS3MO",
@@ -58,7 +78,6 @@ SOURCES = {
 # Longstaff & Schwartz (2001, RFS 14(1), Table 1, p. 127)
 # K = 40, r = 0.06, q = 0.0, 50 exercise dates/year in published FD/LSM columns
 LS2001_TABLE1 = [
-    # (S0, sigma, T, ls2001_fd_50ex_yr)
     (36.0, 0.20, 1.0, 4.478),
     (36.0, 0.20, 2.0, 4.840),
     (36.0, 0.40, 1.0, 7.101),
@@ -88,6 +107,11 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: f.read(65536), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def cmt_to_continuous(y_cmt: float) -> float:
+    """Convert semiannual bond-equivalent Federal Reserve H.15 CMT yield to continuous r."""
+    return 2.0 * math.log(1.0 + 0.5 * y_cmt)
 
 
 class RDX2Parser:
@@ -185,6 +209,8 @@ def bs_price(S: float, K: float, r: float, q: float, sigma: float, T: float, is_
 
 
 def invert_iv(price: float, S: float, K: float, r: float, q: float, T: float, is_call: bool):
+    from scipy.optimize import brentq
+
     intrinsic = (
         max(S * math.exp(-q * T) - K * math.exp(-r * T), 0.0)
         if is_call
@@ -251,6 +277,37 @@ def parse_fred_series(path: Path):
     return rows
 
 
+def parse_fed_h15_sample(path: Path) -> dict[str, dict[str, float]]:
+    """Parse Federal Reserve H.15 direct download CSV (3M, 6M, 1Y, 2Y CMT yields)."""
+    out: dict[str, dict[str, float]] = {}
+    with open(path, "r", newline="") as f:
+        reader = csv.reader(f)
+        header = None
+        for row in reader:
+            if row and row[0] == "Time Period":
+                header = row
+                break
+        if header is None:
+            raise ValueError("Missing 'Time Period' header in fed_h15_sample.csv")
+        idx_3m = header.index("RIFLGFCM03_N.B")
+        idx_6m = header.index("RIFLGFCM06_N.B")
+        idx_1y = header.index("RIFLGFCY01_N.B")
+        idx_2y = header.index("RIFLGFCY02_N.B")
+        for row in reader:
+            if not row or len(row) <= idx_2y:
+                continue
+            vals = (row[idx_3m], row[idx_6m], row[idx_1y], row[idx_2y])
+            if any(v in ("", "ND") for v in vals):
+                continue
+            out[row[0]] = {
+                "3M": float(vals[0]) / 100.0,
+                "6M": float(vals[1]) / 100.0,
+                "1Y": float(vals[2]) / 100.0,
+                "2Y": float(vals[3]) / 100.0,
+            }
+    return out
+
+
 def download_all():
     RAW_DIR.mkdir(parents=True, exist_ok=True)
     for fname, url in SOURCES.items():
@@ -261,34 +318,72 @@ def download_all():
 
 
 def build_derived_datasets():
-    # 1. Parse FRED H.15 Constant Maturity Treasury yields
+    import numpy as np
+
+    # 1. Parse FRED H.15 series AND direct Fed H.15 sample (including published 6M rate!)
     dgs3m = dict(parse_fred_series(RAW_DIR / "fred_DGS3MO.csv"))
     dgs1 = dict(parse_fred_series(RAW_DIR / "fred_DGS1.csv"))
     dgs2 = dict(parse_fred_series(RAW_DIR / "fred_DGS2.csv"))
+    h15_sample = parse_fed_h15_sample(RAW_DIR / "fed_h15_sample.csv")
 
-    common_dates = sorted(set(dgs3m) & set(dgs1) & set(dgs2))
+    common_dates = sorted(set(dgs3m) & set(dgs1) & set(dgs2) & set(h15_sample))
+    assert common_dates, "No common date across FRED and Fed H.15 sample"
     latest_date = common_dates[-1]
     hist_date = "2013-06-24"
     assert hist_date in dgs3m and hist_date in dgs1 and hist_date in dgs2
 
+    # Verify FRED and H.15 sample agree on latest_date
+    h15_latest = h15_sample[latest_date]
+    assert abs(dgs3m[latest_date] - h15_latest["3M"]) < 1e-9
+    assert abs(dgs1[latest_date] - h15_latest["1Y"]) < 1e-9
+    assert abs(dgs2[latest_date] - h15_latest["2Y"]) < 1e-9
+
+    cmt_3m = h15_latest["3M"]
+    cmt_6m = h15_latest["6M"]
+    cmt_1y = h15_latest["1Y"]
+    cmt_2y = h15_latest["2Y"]
+
+    r_3m = cmt_to_continuous(cmt_3m)
+    r_6m = cmt_to_continuous(cmt_6m)
+    r_1y = cmt_to_continuous(cmt_1y)
+    r_2y = cmt_to_continuous(cmt_2y)
+
     yields_rows = [
         {
             "date": hist_date,
-            "label": "SPX_2013_06_24_matching",
-            "dgs3mo": dgs3m[hist_date],
-            "dgs1": dgs1[hist_date],
-            "dgs2": dgs2[hist_date],
+            "label": "SPX_2013_06_24_matching_CMT",
+            "dgs3mo_cmt": round(dgs3m[hist_date], 6),
+            "dgs6mo_cmt": "",
+            "dgs1_cmt": round(dgs1[hist_date], 6),
+            "dgs2_cmt": round(dgs2[hist_date], 6),
+            "r3mo_cont": round(cmt_to_continuous(dgs3m[hist_date]), 6),
+            "r6mo_cont": "",
+            "r1y_cont": round(cmt_to_continuous(dgs1[hist_date]), 6),
+            "r2y_cont": round(cmt_to_continuous(dgs2[hist_date]), 6),
         },
         {
             "date": latest_date,
             "label": "Fed_H15_latest_term_structure",
-            "dgs3mo": dgs3m[latest_date],
-            "dgs1": dgs1[latest_date],
-            "dgs2": dgs2[latest_date],
+            "dgs3mo_cmt": round(cmt_3m, 6),
+            "dgs6mo_cmt": round(cmt_6m, 6),
+            "dgs1_cmt": round(cmt_1y, 6),
+            "dgs2_cmt": round(cmt_2y, 6),
+            "r3mo_cont": round(r_3m, 6),
+            "r6mo_cont": round(r_6m, 6),
+            "r1y_cont": round(r_1y, 6),
+            "r2y_cont": round(r_2y, 6),
         },
     ]
     with open(DATA_DIR / "fed_h15_yields.csv", "w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=["date", "label", "dgs3mo", "dgs1", "dgs2"], lineterminator="\n")
+        w = csv.DictWriter(
+            f,
+            fieldnames=[
+                "date", "label",
+                "dgs3mo_cmt", "dgs6mo_cmt", "dgs1_cmt", "dgs2_cmt",
+                "r3mo_cont", "r6mo_cont", "r1y_cont", "r2y_cont",
+            ],
+            lineterminator="\n",
+        )
         w.writeheader()
         for row in yields_rows:
             w.writerow(row)
@@ -310,7 +405,7 @@ def build_derived_datasets():
 
     S0_spx = 1573.09
     T_spx = 53.0 / 365.0
-    r_2013 = dgs3m[hist_date]  # 0.0006 (6 bps on 2013-06-24)
+    r_2013 = cmt_to_continuous(dgs3m[hist_date])  # ~0.000600 on 2013-06-24
 
     chain_rows = []
     atm_q_estimates = []
@@ -319,9 +414,7 @@ def build_derived_datasets():
         K = float(rec["strike"])
         mid_c = 0.5 * (float(rec["bid.c"]) + float(rec["ask.c"]))
         mid_p = 0.5 * (float(rec["bid.p"]) + float(rec["ask.p"]))
-        # Put-call parity near ATM (1540..1605) to extract exact implied dividend yield q
         if 1540.0 <= K <= 1605.0 and rec["bid.c"] > 0 and rec["bid.p"] > 0:
-            # C - P = S*exp(-qT) - K*exp(-rT) => exp(-qT) = (C - P + K*exp(-rT)) / S
             disc_f = (mid_c - mid_p + K * math.exp(-r_2013 * T_spx)) / S0_spx
             if disc_f > 0:
                 atm_q_estimates.append(-math.log(disc_f) / T_spx)
@@ -342,14 +435,13 @@ def build_derived_datasets():
         )
 
     q_spx = float(np.median(atm_q_estimates))
-    # Invert implied volatility from OTM/ATM option (puts for K <= S0, calls for K > S0)
     for row in chain_rows:
         K = row["strike"]
         is_call = K > S0_spx
         mid = row["mid_c"] if is_call else row["mid_p"]
         iv = invert_iv(mid, S0_spx, K, r_2013, q_spx, T_spx, is_call)
         row["implied_vol"] = round(iv, 6) if iv is not None else ""
-        row["r_2013"] = r_2013
+        row["r_2013"] = round(r_2013, 6)
         row["q_implied"] = round(q_spx, 6)
         row["S0"] = S0_spx
         row["T"] = round(T_spx, 6)
@@ -358,21 +450,9 @@ def build_derived_datasets():
         w = csv.DictWriter(
             f,
             fieldnames=[
-                "S0",
-                "T",
-                "r_2013",
-                "q_implied",
-                "strike",
-                "bid_c",
-                "ask_c",
-                "mid_c",
-                "vol_c",
-                "openint_c",
-                "bid_p",
-                "ask_p",
-                "mid_p",
-                "vol_p",
-                "openint_p",
+                "S0", "T", "r_2013", "q_implied", "strike",
+                "bid_c", "ask_c", "mid_c", "vol_c", "openint_c",
+                "bid_p", "ask_p", "mid_p", "vol_p", "openint_p",
                 "implied_vol",
             ],
             lineterminator="\n",
@@ -380,6 +460,8 @@ def build_derived_datasets():
         w.writeheader()
         for row in chain_rows:
             w.writerow(row)
+
+    full_ivs = [float(r["implied_vol"]) for r in chain_rows if r["implied_vol"] != ""]
 
     # 3. Canonical Longstaff & Schwartz (2001) Table 1 CSV + binary workloads
     ls_contracts = []
@@ -409,41 +491,55 @@ def build_derived_datasets():
     write_workload_bin(DATA_DIR / "ls2001_trinomial.bin", 1, 500, 400, 200, ls_contracts)
     write_workload_bin(DATA_DIR / "ls2001_pde.bin", 2, 200, 400, 250, ls_contracts)
 
-    # 4. Build 200-contract strike x maturity x real-IV surface anchored to
-    #    CRAN RND sp500.2013.06.24 strikes/IVs and latest Fed H.15 yield curve
-    valid_strikes = [
+    # 4. Build 200-contract hypothetical American-exercise counterfactual surface:
+    #    25 liquid real Cboe SPX strikes (1325..1715, OTM bid >= $0.50 -> zero strike-monotonicity
+    #    arbitrage violations across all 4 maturities) x 4 maturities x 2 option types,
+    #    paired with actual published Federal Reserve H.15 3M/6M/1Y/2Y CMT yields converted to
+    #    continuous compounding via r = 2 * ln(1 + y_CMT / 2).
+    liquid_strikes = [
         row
         for row in chain_rows
-        if row["implied_vol"] != "" and 1260.0 <= row["strike"] <= 1850.0 and 0.08 <= float(row["implied_vol"]) <= 0.60
+        if row["implied_vol"] != ""
+        and 1325.0 <= row["strike"] <= 1720.0
+        and (row["bid_c"] >= 0.50 if row["strike"] > S0_spx else row["bid_p"] >= 0.50)
     ]
-    # Pick 25 evenly spaced real strikes across the liquid skew
-    idxs = np.linspace(0, len(valid_strikes) - 1, 25, dtype=int)
-    selected_25 = [valid_strikes[i] for i in idxs]
+    idxs = [round(i * (len(liquid_strikes) - 1) / 24) for i in range(25)]
+    selected_25 = [liquid_strikes[i] for i in idxs]
 
-    r_3m = dgs3m[latest_date]
-    r_1y = dgs1[latest_date]
-    r_2y = dgs2[latest_date]
+    rate_by_maturity = {
+        0.25: (cmt_3m, r_3m),
+        0.50: (cmt_6m, r_6m),
+        1.00: (cmt_1y, r_1y),
+        2.00: (cmt_2y, r_2y),
+    }
 
-    def interp_rate(t_yr: float) -> float:
-        if t_yr <= 0.25:
-            return r_3m
-        if t_yr <= 1.0:
-            return r_3m + (r_1y - r_3m) * ((t_yr - 0.25) / 0.75)
-        return r_1y + (r_2y - r_1y) * ((t_yr - 1.0) / 1.0)
+    # Enforce zero vertical-spread strike-monotonicity violations on European BS prices!
+    for t_yr, (_cmt, r_cont) in rate_by_maturity.items():
+        prev_c = float("inf")
+        prev_p = float("-inf")
+        for row in selected_25:
+            K = float(row["strike"])
+            iv = float(row["implied_vol"])
+            c_px = bs_price(S0_spx, K, r_cont, q_spx, iv, t_yr, True)
+            p_px = bs_price(S0_spx, K, r_cont, q_spx, iv, t_yr, False)
+            assert c_px < prev_c, f"Call strike monotonicity violation at T={t_yr}, K={K}: {c_px} >= {prev_c}"
+            assert p_px > prev_p, f"Put strike monotonicity violation at T={t_yr}, K={K}: {p_px} <= {prev_p}"
+            prev_c, prev_p = c_px, p_px
 
     maturities = [0.25, 0.50, 1.00, 2.00]
     surface_contracts = []
     cid = 0
     for row in selected_25:
         for t_yr in maturities:
-            r_t = interp_rate(t_yr)
-            for opt_type in (0, 1):  # 0=Put, 1=Call
+            y_cmt, r_cont = rate_by_maturity[t_yr]
+            for opt_type in (0, 1):
                 surface_contracts.append(
                     {
                         "id": cid,
                         "S0": S0_spx,
                         "K": float(row["strike"]),
-                        "r": round(r_t, 6),
+                        "r": round(r_cont, 6),
+                        "r_cmt": round(y_cmt, 6),
                         "q": round(q_spx, 6),
                         "sigma": float(row["implied_vol"]),
                         "T": t_yr,
@@ -459,16 +555,8 @@ def build_derived_datasets():
         w = csv.DictWriter(
             f,
             fieldnames=[
-                "id",
-                "S0",
-                "K",
-                "r",
-                "q",
-                "sigma",
-                "T",
-                "option_type",
-                "yield_date",
-                "chain_date",
+                "id", "S0", "K", "r", "r_cmt", "q", "sigma", "T",
+                "option_type", "yield_date", "chain_date",
             ],
             lineterminator="\n",
         )
@@ -480,26 +568,9 @@ def build_derived_datasets():
     write_workload_bin(DATA_DIR / "surface200_trinomial.bin", 1, 500, 400, 200, surface_contracts)
     write_workload_bin(DATA_DIR / "surface200_pde.bin", 2, 200, 400, 250, surface_contracts)
 
-    # 5. Build immutable SHA-256 manifest
-    tracked_files = [
-        "data/raw/fred_DGS3MO.csv",
-        "data/raw/fred_DGS1.csv",
-        "data/raw/fred_DGS2.csv",
-        "data/raw/fed_h15_sample.csv",
-        "data/raw/RND_1.2.tar.gz",
-        "data/fed_h15_yields.csv",
-        "data/spx_2013_06_24_chain.csv",
-        "data/ls2001_table1.csv",
-        "data/spx_surface_200.csv",
-        "data/ls2001_crr.bin",
-        "data/ls2001_trinomial.bin",
-        "data/ls2001_pde.bin",
-        "data/surface200_crr.bin",
-        "data/surface200_trinomial.bin",
-        "data/surface200_pde.bin",
-    ]
+    # 5. Build immutable exact-15-file SHA-256 manifest
     files_manifest = {}
-    for rel in tracked_files:
+    for rel in REQUIRED_FILES:
         p = ROOT / rel
         if not p.is_file():
             raise FileNotFoundError(f"Expected artifact missing: {rel}")
@@ -508,17 +579,31 @@ def build_derived_datasets():
             "bytes": p.stat().st_size,
         }
 
+    sel_ivs = [float(r["implied_vol"]) for r in selected_25]
     manifest = {
-        "schema_version": 1,
-        "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "schema_version": 2,
+        "generated_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "primary_sources": {
             "fed_h15_fred": {
-                "series": ["DGS3MO", "DGS1", "DGS2"],
-                "urls": [SOURCES["fred_DGS3MO.csv"], SOURCES["fred_DGS1.csv"], SOURCES["fred_DGS2.csv"], SOURCES["fed_h15_sample.csv"]],
+                "series": ["DGS3MO", "RIFLGFCM06_N.B", "DGS1", "DGS2"],
+                "urls": [
+                    SOURCES["fred_DGS3MO.csv"],
+                    SOURCES["fred_DGS1.csv"],
+                    SOURCES["fred_DGS2.csv"],
+                    SOURCES["fed_h15_sample.csv"],
+                ],
                 "historical_match_date": hist_date,
                 "latest_yield_date": latest_date,
-                "latest_yields_pct": {
+                "compounding_convention": "H.15 semiannual bond-equivalent CMT yields converted via r_cont = 2 * ln(1 + y_CMT / 2)",
+                "latest_cmt_yields_pct": {
+                    "3M": round(cmt_3m * 100.0, 4),
+                    "6M": round(cmt_6m * 100.0, 4),
+                    "1Y": round(cmt_1y * 100.0, 4),
+                    "2Y": round(cmt_2y * 100.0, 4),
+                },
+                "latest_cont_rates_pct": {
                     "3M": round(r_3m * 100.0, 4),
+                    "6M": round(r_6m * 100.0, 4),
                     "1Y": round(r_1y * 100.0, 4),
                     "2Y": round(r_2y * 100.0, 4),
                 },
@@ -530,12 +615,16 @@ def build_derived_datasets():
                 "spot_close": S0_spx,
                 "days_to_expiry": 53,
                 "n_chain_strikes": len(chain_rows),
+                "full_chain_iv_range_pct": [round(min(full_ivs) * 100.0, 4), round(max(full_ivs) * 100.0, 4)],
+                "selected_25_strike_range": [float(selected_25[0]["strike"]), float(selected_25[-1]["strike"])],
+                "selected_25_iv_range_pct": [round(min(sel_ivs) * 100.0, 4), round(max(sel_ivs) * 100.0, 4)],
                 "implied_dividend_yield": round(q_spx, 6),
+                "note": "SPX options are European-style; the 200-contract surface is a hypothetical American-exercise counterfactual projecting 53-day liquid SPX IVs across 0.25Y-2.00Y with Dec 2026 Treasury yields and verified zero vertical-spread monotonicity violations.",
             },
             "longstaff_schwartz_2001": {
                 "citation": "Longstaff, F. A., & Schwartz, E. S. (2001). Valuing American Options by Simulation: A Simple Least-Squares Approach. Review of Financial Studies, 14(1), 113-147, Table 1 (p. 127).",
                 "n_contracts": len(ls_contracts),
-                "note": "Table 1 FD column evaluates 50 exercise dates/year; continuous-exercise American puts dominate by +0.000 to +0.009.",
+                "note": "Table 1 FD column evaluates 50 exercise dates/year (Bermudan); continuous-exercise American prices differ by both exercise-frequency premium and PDE/lattice discretization error.",
             },
         },
         "files": files_manifest,
@@ -543,25 +632,57 @@ def build_derived_datasets():
     MANIFEST_PATH.write_text(json.dumps(manifest, indent=2) + "\n")
     print(
         f"Refreshed {len(files_manifest)} pinned files | "
-        f"Fed H.15 latest={latest_date} (3M={r_3m*100:.2f}%, 1Y={r_1y*100:.2f}%, 2Y={r_2y*100:.2f}%) | "
-        f"SPX chain={len(chain_rows)} strikes (q_imp={q_spx*100:.2f}%)"
+        f"Fed H.15 latest={latest_date} CMT(3M={cmt_3m*100:.2f}%, 6M={cmt_6m*100:.2f}%, 1Y={cmt_1y*100:.2f}%, 2Y={cmt_2y*100:.2f}%) | "
+        f"SPX liquid 25 strikes={selected_25[0]['strike']:.0f}..{selected_25[-1]['strike']:.0f} (q_imp={q_spx*100:.2f}%, 0 monotonicity violations)"
     )
 
 
-def verify_manifest() -> int:
-    if not MANIFEST_PATH.is_file():
-        print(f"FAIL: manifest missing: {MANIFEST_PATH}", file=sys.stderr)
+def verify_manifest(manifest_path: Path = MANIFEST_PATH) -> int:
+    """Fail-closed exact-set verification against the required 15-file inventory (stdlib-only)."""
+    if not manifest_path.is_file():
+        print(f"FAIL: manifest missing: {manifest_path}", file=sys.stderr)
         return 1
     try:
-        manifest = json.loads(MANIFEST_PATH.read_text())
+        manifest = json.loads(manifest_path.read_text())
     except (OSError, json.JSONDecodeError) as exc:
         print(f"FAIL: manifest unreadable: {exc}", file=sys.stderr)
         return 1
+
+    if not isinstance(manifest, dict):
+        print("FAIL: manifest root must be a JSON object", file=sys.stderr)
+        return 1
+
+    sources = manifest.get("primary_sources")
+    if not isinstance(sources, dict):
+        print("FAIL: manifest missing primary_sources provenance metadata", file=sys.stderr)
+        return 1
+    missing_src = [k for k in REQUIRED_SOURCE_KEYS if not isinstance(sources.get(k), dict) or not sources[k]]
+    if missing_src:
+        print(f"FAIL: manifest missing required primary_sources keys: {missing_src}", file=sys.stderr)
+        return 1
+
     files = manifest.get("files")
     if not isinstance(files, dict) or len(files) == 0:
         print("FAIL: manifest has no pinned files (fail-closed)", file=sys.stderr)
         return 1
-    for rel, meta in files.items():
+
+    expected_set = set(REQUIRED_FILES)
+    actual_set = set(files.keys())
+    missing_entries = sorted(expected_set - actual_set)
+    extra_entries = sorted(actual_set - expected_set)
+    if missing_entries or extra_entries:
+        print(
+            f"FAIL: manifest inventory mismatch (fail-closed): "
+            f"missing={missing_entries}, extra={extra_entries}",
+            file=sys.stderr,
+        )
+        return 1
+
+    for rel in REQUIRED_FILES:
+        meta = files[rel]
+        if not isinstance(meta, dict):
+            print(f"FAIL: malformed metadata for {rel}", file=sys.stderr)
+            return 1
         p = ROOT / rel
         if not p.is_file():
             print(f"FAIL: missing pinned file: {rel}", file=sys.stderr)
@@ -575,7 +696,8 @@ def verify_manifest() -> int:
                 file=sys.stderr,
             )
             return 1
-    print(f"PASS: verified {len(files)} pinned data files against data/manifest.json")
+
+    print(f"PASS: verified exact {len(REQUIRED_FILES)}-file pinned inventory against {manifest_path.name}")
     return 0
 
 
@@ -585,30 +707,38 @@ def main():
     group.add_argument(
         "--verify",
         action="store_true",
-        default=True,
-        help="Read-only offline SHA-256 verification against data/manifest.json (default).",
+        default=False,
+        help="Read-only offline SHA-256 verification against exact 15-file inventory (default).",
     )
     group.add_argument(
         "--refresh",
         action="store_true",
+        default=False,
         help="Download primary sources, rebuild derived CSV/binary workloads, and rewrite manifest.json.",
     )
     group.add_argument(
         "--rebuild-from-raw",
         action="store_true",
+        default=False,
         help="Rebuild derived CSV/binary workloads and manifest.json from already-downloaded data/raw/.",
+    )
+    parser.add_argument(
+        "--manifest",
+        type=Path,
+        default=MANIFEST_PATH,
+        help="Optional alternate manifest path for --verify testing.",
     )
     args = parser.parse_args()
 
     if args.refresh:
         download_all()
         build_derived_datasets()
-        sys.exit(verify_manifest())
+        sys.exit(verify_manifest(args.manifest))
     elif args.rebuild_from_raw:
         build_derived_datasets()
-        sys.exit(verify_manifest())
+        sys.exit(verify_manifest(args.manifest))
     else:
-        sys.exit(verify_manifest())
+        sys.exit(verify_manifest(args.manifest))
 
 
 if __name__ == "__main__":

@@ -3,6 +3,8 @@ __pycache__/
 *.o
 *.dSYM/
 .DS_Store
+.venv/
+.pytest_cache/
 baselines/c/american_c
 baselines/c/american_c_simd
 *.tmp

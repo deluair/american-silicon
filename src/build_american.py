@@ -7,12 +7,16 @@ ZERO libm, and ZERO dynamic library imports (`otool -L` and `nm -u` empty).
 
 Algorithms compiled directly to ARM64 + NEON (.2d) machine code:
   - Mode 0: Cox-Ross-Rubinstein (1979) Binomial Lattice (American + European + Greeks)
-            with contiguous parity-split payoff tables and 4-wide NEON .2d backward induction
+            with contiguous parity-split payoff tables, 4-wide NEON .2d backward induction,
+            and strict risk-neutral probability domain guard 0 < p < 1
   - Mode 1: Kamrad-Ritchken Symmetric Trinomial Lattice (American + European + Greeks)
-            with 4-wide NEON .2d backward induction
+            with dx = sigma * sqrt(3 * dt), 4-wide NEON .2d backward induction,
+            and strict branching probability domain guard 0 < p_u, p_m, p_d < 1
   - Mode 2: Crank-Nicolson Log-Price PDE with Projected Successive Over-Relaxation (PSOR)
-            free-boundary complementarity solver, Thomas European solver, NEON .2d RHS &
-            complementarity residual `max |min(V - g, -LV)|`, and 16-point exercise boundary S*(t)
+            free-boundary complementarity solver, M-matrix / cell-Peclet validation,
+            2-contract NEON .2d cross-contract SoA batching + 2-op critical-path PSOR
+            scheduling + pre-inverted Thomas pivots, smooth-pasting sub-grid S*(t_k)
+            interpolation, and strict PSOR convergence + finiteness guards
   - Mode 3: Internal transcendental ULP probe (`exp_f64`, `log_f64`) directly on shipped binary
 
 Hardened runtime invariants (exact deterministic exit codes):
@@ -20,10 +24,12 @@ Hardened runtime invariants (exact deterministic exit codes):
   2: Invalid CLI argument count (argc != 3)
   3: Input file open/fstat64 failure
   4: Invalid header (magic/version/count/size mismatch/overflow)
-  5: Non-finite float64 (NaN or +-Inf via 0x7FF exponent mask) in input
-  6: Invalid domain (S0, K, T, sigma <= 0; step/grid bounds; option_type; mode; omega)
+  5: Non-finite float64 (NaN or +-Inf via 0x7FF exponent mask) in input or computed output
+  6: Invalid domain (S0, K, T, sigma <= 0; n_steps < 3 or bounds; grid/omega bounds;
+     CRR p not in (0,1); Trinomial p_u/p_m/p_d not in (0,1); PDE M-matrix / Peclet violation)
   7: Input == Output file aliasing ((st_dev, st_ino) checked on opened fds BEFORE ftruncate)
   8: Output file open/ftruncate/mmap failure
+  9: PSOR non-convergence (max_psor_iter exhausted before max_diff < 1e-12)
 """
 
 from __future__ import annotations
@@ -83,20 +89,21 @@ EXIT_NONFINITE = 5
 EXIT_DOMAIN = 6
 EXIT_ALIAS = 7
 EXIT_OUTPUT = 8
+EXIT_CONVERGENCE = 9
 
 # ARM64 condition codes
 COND_EQ = 0x0
 COND_NE = 0x1
 COND_CS = 0x2  # HS / carry set
 COND_CC = 0x3  # LO / carry clear
-COND_MI = 0x4
-COND_PL = 0x5
+COND_MI = 0x4  # FP strictly less-than (ordered; false on NaN!)
+COND_PL = 0x5  # FP >= or NaN
 COND_HI = 0x8
-COND_LS = 0x9
-COND_GE = 0xA
-COND_LT = 0xB
-COND_GT = 0xC
-COND_LE = 0xD
+COND_LS = 0x9  # FP <= (ordered; false on NaN!)
+COND_GE = 0xA  # FP >= (ordered; false on NaN)
+COND_LT = 0xB  # signed int < (NOTE: after FCMP, TRUE on NaN!)
+COND_GT = 0xC  # FP > (ordered; false on NaN)
+COND_LE = 0xD  # signed int <= (NOTE: after FCMP, TRUE on NaN!)
 
 
 def _chk_gpr(r: int, allow_zero: bool = False) -> int:
@@ -584,6 +591,11 @@ class Asm:
         assert -256 <= simm9 <= 255
         self.emit(0x3C800000 | ((simm9 & 0x1FF) << 12) | (xn << 5) | qt)
 
+    def mov_v16b(self, vd: int, vn: int):
+        _chk_fpr(vd)
+        _chk_fpr(vn)
+        self.emit(0x4EA01C00 | (vn << 16) | (vn << 5) | vd)
+
     def dup_2d(self, vd: int, vn: int):
         _chk_fpr(vd)
         _chk_fpr(vn)
@@ -613,6 +625,12 @@ class Asm:
         _chk_fpr(vm)
         self.emit(0x4E60CC00 | (vm << 16) | (vn << 5) | vd)
 
+    def fmls_2d(self, vd: int, vn: int, vm: int):
+        _chk_fpr(vd)
+        _chk_fpr(vn)
+        _chk_fpr(vm)
+        self.emit(0x4EE0CC00 | (vm << 16) | (vn << 5) | vd)
+
     def fmax_2d(self, vd: int, vn: int, vm: int):
         _chk_fpr(vd)
         _chk_fpr(vn)
@@ -633,20 +651,17 @@ class Asm:
     def finalize(self) -> tuple[bytes, bytes, int]:
         """Link code + 16-byte-aligned constant pool, resolve all PC-relative fixups."""
         code_bytes_len = len(self.words) * 4
-        # Pad between code and const pool to 16-byte boundary
         pad_bytes = (16 - (code_bytes_len % 16)) % 16
         const_start_bytes = code_bytes_len + pad_bytes
 
         const_buf = bytearray()
         const_offsets_words: dict[str, int] = {}
 
-        # Place 16-byte vector constants first (16-byte aligned!)
         for lbl, (v0, v1) in self.vec2_consts.items():
             assert len(const_buf) % 16 == 0
             const_offsets_words[lbl] = (const_start_bytes + len(const_buf)) // 4
             const_buf += struct.pack("<dd", v0, v1)
 
-        # Place 8-byte scalar float64 constants next
         for lbl, val in self.f64_consts.items():
             assert len(const_buf) % 8 == 0
             const_offsets_words[lbl] = (const_start_bytes + len(const_buf)) // 4
@@ -674,51 +689,54 @@ class Asm:
         return code_bytes, bytes(const_buf), pad_bytes
 
 
+def emit_chk_f64_finite(a: Asm, d_reg: int, x_tmp: int, x_mask: int, fail_lbl: str):
+    """Branch to fail_lbl if float64 in d_reg is NaN or +-Inf (0x7FF exponent mask)."""
+    a.fmov_x_d(x_tmp, d_reg)
+    a.mov_imm64(x_mask, 0x7FF0000000000000)
+    a.and_reg(x_tmp, x_tmp, x_mask)
+    a.cmp_reg(x_tmp, x_mask)
+    a.b_cond(COND_EQ, fail_lbl)
+
+
 def emit_exp_f64(a: Asm):
     """
     exp_f64(d0) -> d0
     Cody-Waite range reduction + degree-13 Horner polynomial (fmadd) + IEEE-754 2^k scaling.
-    Clobbers: x0-x3, d0-d7. Preserves callee-saved x19-x29 and d8-d15!
+    Clobbers: x0-x3, d0-d7. Preserves callee-saved x19-x29, d8-d15, and v16-v31!
     """
     a.label("exp_f64")
-    # Check upper/lower bounds
     a.ldr_d_const(1, "exp_hi", 709.782712893384)
     a.fcmp_d(0, 1)
     a.b_cond(COND_GT, "exp_overflow")
     a.ldr_d_const(1, "exp_lo", -745.1332191019412)
     a.fcmp_d(0, 1)
-    a.b_cond(COND_LT, "exp_underflow")
+    a.b_cond(COND_MI, "exp_underflow")  # Ordered strictly-less-than (false on NaN!)
 
-    # k_f = frintn(x * INV_LN2), k_i = fcvtns(k_f)
     a.ldr_d_const(1, "inv_ln2", 1.44269504088896340736)
     a.fmul_d(2, 0, 1)
-    a.frintn_d(2, 2)            # d2 = k (float64 integer)
-    a.fcvtns_x_d(0, 2)          # x0 = k (int64)
+    a.frintn_d(2, 2)
+    a.fcvtns_x_d(0, 2)
 
-    # Cody-Waite split: r = (x - k * LN2_HI) - k * LN2_LO
     a.ldr_d_const(3, "ln2_hi", 0.69314718036912381649017333984375)
     a.ldr_d_const(4, "ln2_lo", 1.90821492927058770002e-10)
-    a.fmsub_d(1, 2, 3, 0)       # d1 = x - k * LN2_HI
-    a.fmsub_d(1, 2, 4, 1)       # d1 = r = d1 - k * LN2_LO
+    a.fmsub_d(1, 2, 3, 0)
+    a.fmsub_d(1, 2, 4, 1)
 
-    # Horner degree 13: p = 1/13! ; for n in 12..1: p = p*r + 1/n! ; p = p*r + 1
     a.ldr_d_const(3, "e_c13", 1.0 / math.factorial(13))
     for k in range(12, 0, -1):
         a.ldr_d_const(4, f"e_c{k}", 1.0 / math.factorial(k))
         a.fmadd_d(3, 3, 1, 4)
     a.ldr_d_const(4, "one", 1.0)
-    a.fmadd_d(3, 3, 1, 4)       # d3 = exp(r)
+    a.fmadd_d(3, 3, 1, 4)
 
-    # Split exponent scaling k = k1 + k2 so subnormal / extreme k never overflows exponent field
-    # k1 = k >> 1 (arithmetic), k2 = k - k1
-    a.asr_imm(1, 0, 1)          # x1 = k1
-    a.sub_reg(2, 0, 1)          # x2 = k2
+    a.asr_imm(1, 0, 1)
+    a.sub_reg(2, 0, 1)
     a.add_imm(1, 1, 1023)
     a.lsl_imm(1, 1, 52)
-    a.fmov_d_x(5, 1)            # d5 = 2^k1
+    a.fmov_d_x(5, 1)
     a.add_imm(2, 2, 1023)
     a.lsl_imm(2, 2, 52)
-    a.fmov_d_x(6, 2)            # d6 = 2^k2
+    a.fmov_d_x(6, 2)
     a.fmul_d(0, 3, 5)
     a.fmul_d(0, 0, 6)
     a.ret()
@@ -737,15 +755,14 @@ def emit_log_f64(a: Asm):
     """
     log_f64(d0) -> d0 (for x > 0)
     Exponent extraction + [1/sqrt(2), sqrt(2)] normalization + artanh series to w^9/19.
-    Clobbers: x0-x3, d0-d7. Preserves callee-saved x19-x29 and d8-d15!
+    Clobbers: x0-x3, d0-d7. Preserves callee-saved x19-x29, d8-d15, and v16-v31!
     """
     a.label("log_f64")
-    # Handle subnormals by pre-multiplying by 2^54 if exponent == 0
     a.fmov_x_d(0, 0)
     a.lsr_imm(1, 0, 52)
     a.mov_imm64(2, 0x7FF)
-    a.and_reg(1, 1, 2)          # x1 = raw biased exponent
-    a.movz(3, 0)                # x3 = subnormal shift adjust (0 or -54)
+    a.and_reg(1, 1, 2)
+    a.movz(3, 0)
     a.cbnz(1, "log_normal")
     a.ldr_d_const(1, "two54", float(1 << 54))
     a.fmul_d(0, 0, 1)
@@ -755,15 +772,13 @@ def emit_log_f64(a: Asm):
     a.mov_imm64(3, -54)
 
     a.label("log_normal")
-    a.sub_imm(1, 1, 1023)       # x1 = unbiased exponent k
+    a.sub_imm(1, 1, 1023)
     a.add_reg(1, 1, 3)
 
-    # Extract mantissa in [1, 2)
     a.mov_imm64(2, 0x000FFFFFFFFFFFFF)
     a.and_reg(0, 0, 2)
     a.mov_imm64(2, 0x3FF0000000000000)
     a.orr_reg(0, 0, 2)
-    # If m >= sqrt(2) (bits >= 0x3FF6A09E667F3BCD), m *= 0.5 and k += 1
     a.mov_imm64(2, 0x3FF6A09E667F3BCD)
     a.cmp_reg(0, 2)
     a.b_cond(COND_CC, "log_in_range")
@@ -777,43 +792,197 @@ def emit_log_f64(a: Asm):
     a.fmov_d_x(0, 0)
 
     a.label("log_poly")
-    # d0 = m in [1/sqrt(2), sqrt(2)], x1 = k
     a.ldr_d_const(1, "one", 1.0)
-    a.fsub_d(2, 0, 1)           # m - 1
-    a.fadd_d(3, 0, 1)           # m + 1
-    a.fdiv_d(2, 2, 3)           # d2 = z = (m - 1) / (m + 1)
-    a.fmul_d(3, 2, 2)           # d3 = w = z * z
+    a.fsub_d(2, 0, 1)
+    a.fadd_d(3, 0, 1)
+    a.fdiv_d(2, 2, 3)
+    a.fmul_d(3, 2, 2)
 
-    # Horner: s = 1/19 + w*(1/17 + ... + w*(1/3 + ...))
     a.ldr_d_const(4, "l_c19", 1.0 / 19.0)
     for denom in (17, 15, 13, 11, 9, 7, 5, 3):
         a.ldr_d_const(5, f"l_c{denom}", 1.0 / float(denom))
         a.fmadd_d(4, 4, 3, 5)
-    # s = 1 + w * s -> ln(m) = 2 * z * (1 + w * s)
-    a.fmadd_d(4, 4, 3, 1)       # d4 = 1 + w * s
-    a.fadd_d(2, 2, 2)           # d2 = 2 * z
-    a.fmul_d(4, 2, 4)           # d4 = ln(m)
+    a.fmadd_d(4, 4, 3, 1)
+    a.fadd_d(2, 2, 2)
+    a.fmul_d(4, 2, 4)
 
-    # ln(x) = k * LN2_HI + (k * LN2_LO + ln(m))
-    a.scvtf_d_x(5, 1)           # d5 = float64(k)
+    a.scvtf_d_x(5, 1)
     a.ldr_d_const(6, "ln2_lo", 1.90821492927058770002e-10)
     a.ldr_d_const(7, "ln2_hi", 0.69314718036912381649017333984375)
-    a.fmadd_d(4, 5, 6, 4)       # d4 = k * LN2_LO + ln(m)
-    a.fmadd_d(0, 5, 7, 4)       # d0 = k * LN2_HI + d4
+    a.fmadd_d(4, 5, 6, 4)
+    a.fmadd_d(0, 5, 7, 4)
+    a.ret()
+
+
+def emit_boundary_interp(a: Asm):
+    """
+    extract_boundary_strided(x0=V_am_base, x1=G_base, x2=S_grid_base, x3=M, x4=opt_type, x5=stride_bytes) -> d0
+
+    Smooth-pasting sub-grid free-boundary extractor:
+      - Put (opt == 0): finds largest i_star in 1..M-1 with G[i] > 0 and V_am[i] - G[i] <= 1e-10.
+        If i_star + 2 <= M, interpolates via sqrt(V - G) linear extrapolation across [i_star, i_star+1].
+      - Call (opt == 1): symmetric downward scan from M-1 down to 1, interpolating across [i_star-1, i_star].
+    Clobbers: x0-x9, d0-d7. Preserves x19-x29, d8-d15, v16-v31!
+    """
+    a.label("extract_boundary_strided")
+    a.ldr_d_const(7, "b_tol_tight", 1e-10)
+    a.ldr_d_const(6, "zero", 0.0)
+    a.movz(6, 0)                # x6 = i_star = 0
+    a.sub_imm(7, 3, 1)          # x7 = M - 1
+    a.cbnz(4, "eb_call_scan")
+
+    # Put scan: i = 1 .. M-1
+    a.movz(8, 1)
+    a.label("eb_put_loop")
+    a.cmp_reg(8, 7)
+    a.b_cond(COND_GT, "eb_put_found")
+    a.mul(9, 8, 5)              # byte offset = i * stride
+    a.add_reg(9, 1, 9)
+    a.ldr_d(0, 9, 0)            # G[i]
+    a.fcmp_d_zero(0)
+    a.b_cond(COND_LE, "eb_put_found")
+    a.mul(9, 8, 5)
+    a.add_reg(9, 0, 9)
+    a.ldr_d(1, 9, 0)            # V_am[i]
+    a.fsub_d(1, 1, 0)           # V_am[i] - G[i]
+    a.fcmp_d(1, 7)
+    a.b_cond(COND_GT, "eb_put_next")
+    a.mov(6, 8)                 # i_star = i
+    a.label("eb_put_next")
+    a.add_imm(8, 8, 1)
+    a.b("eb_put_loop")
+
+    a.label("eb_put_found")
+    a.cbz(6, "eb_ret_zero")
+    # Load S_grid[i_star] -> d0
+    a.mul(9, 6, 5)
+    a.add_reg(9, 2, 9)
+    a.ldr_d(0, 9, 0)
+    # Check i_star + 2 <= M
+    a.add_imm(8, 6, 2)
+    a.cmp_reg(8, 3)
+    a.b_cond(COND_GT, "eb_ret_d0")
+    # d1 = max(V[i_star+1] - G[i_star+1], 0), d2 = max(V[i_star+2] - G[i_star+2], 0)
+    a.add_imm(8, 6, 1)          # i_star + 1
+    a.mul(9, 8, 5)
+    a.add_reg(8, 0, 9)
+    a.ldr_d(1, 8, 0)
+    a.add_reg(8, 1, 9)
+    a.ldr_d(2, 8, 0)
+    a.fsub_d(1, 1, 2)
+    a.fmax_d(1, 1, 6)
+    a.fsqrt_d(1, 1)             # s1
+    # S_grid[i_star+1] -> d3
+    a.add_reg(8, 2, 9)
+    a.ldr_d(3, 8, 0)
+
+    a.add_imm(8, 6, 2)          # i_star + 2
+    a.mul(9, 8, 5)
+    a.add_reg(8, 0, 9)
+    a.ldr_d(2, 8, 0)
+    a.add_reg(8, 1, 9)
+    a.ldr_d(4, 8, 0)
+    a.fsub_d(2, 2, 4)
+    a.fmax_d(2, 2, 6)
+    a.fsqrt_d(2, 2)             # s2
+
+    # frac = clamp(1 - s1 / (s2 - s1), 0, 1) if s2 > s1 else 0.5
+    a.ldr_d_const(4, "half", 0.5)
+    a.fcmp_d(2, 1)
+    a.b_cond(COND_LE, "eb_put_apply")
+    a.fsub_d(5, 2, 1)           # s2 - s1
+    a.fdiv_d(4, 1, 5)           # s1 / (s2 - s1)
+    a.ldr_d_const(5, "one", 1.0)
+    a.fsub_d(4, 5, 4)           # 1 - s1/(s2 - s1)
+    a.fmax_d(4, 4, 6)           # max(..., 0)
+    a.fmin_d(4, 4, 5)           # min(..., 1)
+    a.label("eb_put_apply")
+    # d0 = S[i_star] + frac * (S[i_star+1] - S[i_star])
+    a.fsub_d(3, 3, 0)
+    a.fmadd_d(0, 4, 3, 0)
+    a.ret()
+
+    # Call scan: i = M-1 down to 1
+    a.label("eb_call_scan")
+    a.mov(8, 7)
+    a.label("eb_call_loop")
+    a.cmp_imm(8, 1)
+    a.b_cond(COND_LT, "eb_call_found")
+    a.mul(9, 8, 5)
+    a.add_reg(9, 1, 9)
+    a.ldr_d(0, 9, 0)            # G[i]
+    a.fcmp_d_zero(0)
+    a.b_cond(COND_LE, "eb_call_found")
+    a.mul(9, 8, 5)
+    a.add_reg(9, 0, 9)
+    a.ldr_d(1, 9, 0)            # V_am[i]
+    a.fsub_d(1, 1, 0)
+    a.fcmp_d(1, 7)
+    a.b_cond(COND_GT, "eb_call_next")
+    a.mov(6, 8)
+    a.label("eb_call_next")
+    a.sub_imm(8, 8, 1)
+    a.b("eb_call_loop")
+
+    a.label("eb_call_found")
+    a.cbz(6, "eb_ret_zero")
+    a.mul(9, 6, 5)
+    a.add_reg(9, 2, 9)
+    a.ldr_d(0, 9, 0)            # S[i_star]
+    a.cmp_imm(6, 2)
+    a.b_cond(COND_LT, "eb_ret_d0")
+    a.sub_imm(8, 6, 1)          # i_star - 1
+    a.mul(9, 8, 5)
+    a.add_reg(8, 0, 9)
+    a.ldr_d(1, 8, 0)
+    a.add_reg(8, 1, 9)
+    a.ldr_d(2, 8, 0)
+    a.fsub_d(1, 1, 2)
+    a.fmax_d(1, 1, 6)
+    a.fsqrt_d(1, 1)             # s1
+    a.add_reg(8, 2, 9)
+    a.ldr_d(3, 8, 0)            # S[i_star - 1]
+
+    a.sub_imm(8, 6, 2)          # i_star - 2
+    a.mul(9, 8, 5)
+    a.add_reg(8, 0, 9)
+    a.ldr_d(2, 8, 0)
+    a.add_reg(8, 1, 9)
+    a.ldr_d(4, 8, 0)
+    a.fsub_d(2, 2, 4)
+    a.fmax_d(2, 2, 6)
+    a.fsqrt_d(2, 2)             # s2
+
+    a.ldr_d_const(4, "half", 0.5)
+    a.fcmp_d(2, 1)
+    a.b_cond(COND_LE, "eb_call_apply")
+    a.fsub_d(5, 2, 1)
+    a.fdiv_d(4, 1, 5)
+    a.ldr_d_const(5, "one", 1.0)
+    a.fsub_d(4, 5, 4)
+    a.fmax_d(4, 4, 6)
+    a.fmin_d(4, 4, 5)
+    a.label("eb_call_apply")
+    # d0 = S[i_star] - frac * (S[i_star] - S[i_star-1])
+    a.fsub_d(3, 0, 3)
+    a.fmsub_d(0, 4, 3, 0)
+    a.ret()
+
+    a.label("eb_ret_zero")
+    a.fmov_d(0, 6)
+    a.label("eb_ret_d0")
     a.ret()
 
 
 def emit_crr_solver(a: Asm):
     """
-    solve_crr(x19=rec_in_ptr, x20=rec_out_ptr, x21=n_steps, x24=scratch_base)
+    solve_crr(x19=rec_in_ptr, x20=rec_out_ptr, x21=n_steps, x24=scratch_base) -> x0 (status)
 
     Scratch buffers (stride 0x80000 = 65,536 doubles each):
       buf0 (+0x00000): V_am[0..N]
       buf1 (+0x80000): V_eu[0..N]
-      buf2 (+0x100000): Payoff_even[0..N]  (m = 2*idx - N_even, i.e. exponent step +2)
-      buf3 (+0x180000): Payoff_odd[0..N]   (m = 2*idx - N_odd,  i.e. exponent step +2)
-
-    Uses 4-wide unrolled NEON .2d (fmul.2d + fmla.2d + fmax.2d) on contiguous memory!
+      buf2 (+0x100000): Payoff_even[0..N]
+      buf3 (+0x180000): Payoff_odd[0..N]
     """
     a.label("solve_crr")
     a.stp_pre_sp(29, 30, -16)
@@ -823,102 +992,104 @@ def emit_crr_solver(a: Asm):
     a.stp_d_pre_sp(10, 11, -16)
     a.stp_d_pre_sp(12, 13, -16)
     a.stp_d_pre_sp(14, 15, -16)
-    a.sub_sp_imm(96)  # Local stack slots: [0]=dt, [8]=u, [16]=d, [24]=S0, [32]=K, [40]=V20, [48]=V21, [56]=V22, [64]=V10, [72]=V11, [80]=u2, [88]=opt_type
+    a.sub_sp_imm(96)
 
-    # Load contract parameters
-    a.ldr_d(8, 19, 0)           # d8  = S0
-    a.ldr_d(9, 19, 8)           # d9  = K
-    a.ldr_d(10, 19, 16)         # d10 = r
-    a.ldr_d(11, 19, 24)         # d11 = q
-    a.ldr_d(12, 19, 32)         # d12 = sigma
-    a.ldr_d(13, 19, 40)         # d13 = T
-    a.ldr_x(25, 19, 48)         # x25 = option_type (0=Put, 1=Call)
-    a.str_d_sp(8, 24)           # [24] = S0
-    a.str_d_sp(9, 32)           # [32] = K
-    a.str_x_sp(25, 88)          # [88] = opt_type
+    a.ldr_d(8, 19, 0)           # S0
+    a.ldr_d(9, 19, 8)           # K
+    a.ldr_d(10, 19, 16)         # r
+    a.ldr_d(11, 19, 24)         # q
+    a.ldr_d(12, 19, 32)         # sigma
+    a.ldr_d(13, 19, 40)         # T
+    a.ldr_x(25, 19, 48)         # opt_type
+    a.str_d_sp(8, 24)
+    a.str_d_sp(9, 32)
+    a.str_x_sp(25, 88)
 
     # dt = T / N
-    a.ucvtf_d_x(0, 21)          # d0 = N
-    a.fdiv_d(14, 13, 0)         # d14 = dt
-    a.str_d_sp(14, 0)           # [0] = dt
+    a.ucvtf_d_x(0, 21)
+    a.fdiv_d(14, 13, 0)
+    a.str_d_sp(14, 0)
 
-    # u = exp(sigma * sqrt(dt)), d = 1 / u, u2 = u * u
+    # u = exp(sigma * sqrt(dt)), d = 1 / u
     a.fsqrt_d(0, 14)
     a.fmul_d(0, 12, 0)
     a.bl("exp_f64")
-    a.fmov_d(15, 0)             # d15 = u
-    a.str_d_sp(15, 8)           # [8] = u
+    a.fmov_d(15, 0)
+    a.str_d_sp(15, 8)
     a.ldr_d_const(1, "one", 1.0)
     a.fdiv_d(1, 1, 15)
-    a.str_d_sp(1, 16)           # [16] = d
+    a.str_d_sp(1, 16)
     a.fmul_d(2, 15, 15)
-    a.str_d_sp(2, 80)           # [80] = u2
+    a.str_d_sp(2, 80)
 
     # disc = exp(-r * dt)
     a.fneg_d(0, 10)
     a.fmul_d(0, 0, 14)
     a.bl("exp_f64")
-    a.fmov_d(12, 0)             # d12 = disc
+    a.fmov_d(12, 0)
 
     # growth = exp((r - q) * dt)
     a.fsub_d(0, 10, 11)
     a.fmul_d(0, 0, 14)
-    a.bl("exp_f64")             # d0 = growth
+    a.bl("exp_f64")
 
-    # p = (growth - d) / (u - d), dp = disc * p, dq = disc * (1 - p)
-    a.ldr_d_sp(1, 16)           # d1 = d
-    a.ldr_d_sp(2, 8)            # d2 = u
+    # p = (growth - d) / (u - d)
+    a.ldr_d_sp(1, 16)           # d
+    a.ldr_d_sp(2, 8)            # u
     a.fsub_d(3, 0, 1)           # growth - d
     a.fsub_d(4, 2, 1)           # u - d
-    a.fdiv_d(3, 3, 4)           # d3 = p
+    a.fdiv_d(3, 3, 4)           # p
+
+    # Strict finiteness (0x7FF) on u, d, disc, p -> EXIT_NONFINITE
+    emit_chk_f64_finite(a, 2, 0, 1, "crr_ret_nonfinite")
+    emit_chk_f64_finite(a, 1, 0, 1, "crr_ret_nonfinite")
+    emit_chk_f64_finite(a, 12, 0, 1, "crr_ret_nonfinite")
+    emit_chk_f64_finite(a, 3, 0, 1, "crr_ret_nonfinite")
+
+    # Strict risk-neutral probability domain guard: 0.0 < p < 1.0 -> else EXIT_DOMAIN
+    a.fcmp_d_zero(3)
+    a.b_cond(COND_LE, "crr_ret_domain")
     a.ldr_d_const(4, "one", 1.0)
-    a.fsub_d(4, 4, 3)           # d4 = 1 - p
-    a.fmul_d(13, 12, 3)         # d13 = dp = disc * p
-    a.fmul_d(14, 12, 4)         # d14 = dq = disc * (1 - p)
-    # Broadcast dq -> v16.2d, dp -> v17.2d for NEON .2d!
+    a.fcmp_d(3, 4)
+    a.b_cond(COND_GE, "crr_ret_domain")
+
+    a.fsub_d(4, 4, 3)           # 1 - p
+    a.fmul_d(13, 12, 3)         # dp = disc * p
+    a.fmul_d(14, 12, 4)         # dq = disc * (1 - p)
     a.dup_2d(16, 14)
     a.dup_2d(17, 13)
 
-    # Precompute Payoff_even (buf2) and Payoff_odd (buf3)
-    # Let N_even = N if (N % 2 == 0) else (N - 1); count_even = N_even + 1
-    #   S_even[k] = S0 * exp((2*k - N_even) * sigma * sqrt(dt)) = S0 * u^(2*k - N_even)
-    # Let N_odd  = N if (N % 2 == 1) else (N - 1); count_odd  = N_odd + 1
-    #   S_odd[k]  = S0 * u^(2*k - N_odd)
-    # Using exact per-node exp() once (O(N) only!) avoids cumulative multiplicative drift!
-    # Wait: step_log = sigma * sqrt(dt) = log(u)! Let's compute step_log = log(u) or sigma*sqrt(dt)!
-    a.ldr_d_sp(0, 0)            # dt
+    # step_log = sigma * sqrt(dt)
+    a.ldr_d_sp(0, 0)
     a.fsqrt_d(0, 0)
-    a.ldr_d(1, 19, 32)          # sigma
-    a.fmul_d(15, 1, 0)          # d15 = sigma * sqrt(dt)
+    a.ldr_d(1, 19, 32)
+    a.fmul_d(15, 1, 0)
 
-    # Compute N_even in x26, N_odd in x27
     a.mov_imm64(0, 1)
-    a.and_reg(0, 21, 0)         # x0 = N & 1
-    a.sub_reg(26, 21, 0)        # x26 = N_even = N - (N & 1)
+    a.and_reg(0, 21, 0)
+    a.sub_reg(26, 21, 0)        # N_even
     a.mov_imm64(1, 1)
-    a.sub_reg(1, 1, 0)          # x1 = 1 - (N & 1)
-    a.sub_reg(27, 21, 1)        # x27 = N_odd = N - (1 - (N & 1))
+    a.sub_reg(1, 1, 0)
+    a.sub_reg(27, 21, 1)        # N_odd
 
-    # Helper loop 1: fill Payoff_even[0..N_even] at x24 + 0x100000
     a.mov_imm64(10, 0x100000)
-    a.add_reg(28, 24, 10)       # x28 = Payoff_even ptr
-    a.movz(25, 0)               # k = 0
+    a.add_reg(28, 24, 10)
+    a.movz(25, 0)
     a.label("crr_fill_even")
     a.cmp_reg(25, 26)
     a.b_cond(COND_GT, "crr_fill_even_done")
-    # m = 2*k - N_even
     a.add_reg(0, 25, 25)
     a.sub_reg(0, 0, 26)
     a.scvtf_d_x(0, 0)
     a.fmul_d(0, 0, 15)
-    a.bl("exp_f64")             # d0 = exp(m * sig * sqrt(dt))
-    a.fmul_d(0, 8, 0)           # d0 = S
-    a.ldr_x_sp(1, 88)           # opt_type
+    a.bl("exp_f64")
+    a.fmul_d(0, 8, 0)
+    a.ldr_x_sp(1, 88)
     a.cbnz(1, "crr_ev_call")
-    a.fsub_d(0, 9, 0)           # K - S
+    a.fsub_d(0, 9, 0)
     a.b("crr_ev_max")
     a.label("crr_ev_call")
-    a.fsub_d(0, 0, 9)           # S - K
+    a.fsub_d(0, 0, 9)
     a.label("crr_ev_max")
     a.ldr_d_const(1, "zero", 0.0)
     a.fmax_d(0, 0, 1)
@@ -927,10 +1098,9 @@ def emit_crr_solver(a: Asm):
     a.b("crr_fill_even")
     a.label("crr_fill_even_done")
 
-    # Helper loop 2: fill Payoff_odd[0..N_odd] at x24 + 0x180000
     a.mov_imm64(10, 0x180000)
-    a.add_reg(28, 24, 10)       # x28 = Payoff_odd ptr
-    a.movz(25, 0)               # k = 0
+    a.add_reg(28, 24, 10)
+    a.movz(25, 0)
     a.label("crr_fill_odd")
     a.cmp_reg(25, 27)
     a.b_cond(COND_GT, "crr_fill_odd_done")
@@ -954,21 +1124,20 @@ def emit_crr_solver(a: Asm):
     a.b("crr_fill_odd")
     a.label("crr_fill_odd_done")
 
-    # Initialize V_am (buf0) and V_eu (buf1) from terminal payoff (Payoff_even if N even, else Payoff_odd)
     a.mov_imm64(10, 0x100000)
     a.mov_imm64(11, 0x180000)
     a.mov_imm64(0, 1)
     a.tst_reg(21, 0)
     a.b_cond(COND_EQ, "crr_init_even")
-    a.add_reg(12, 24, 11)       # Payoff_odd
+    a.add_reg(12, 24, 11)
     a.b("crr_init_copy")
     a.label("crr_init_even")
-    a.add_reg(12, 24, 10)       # Payoff_even
+    a.add_reg(12, 24, 10)
     a.label("crr_init_copy")
-    a.mov(10, 24)               # V_am ptr
+    a.mov(10, 24)
     a.mov_imm64(11, 0x80000)
-    a.add_reg(11, 24, 11)       # V_eu ptr
-    a.add_imm(13, 21, 1)        # count = N + 1
+    a.add_reg(11, 24, 11)
+    a.add_imm(13, 21, 1)
     a.movz(14, 0)
     a.label("crr_init_loop")
     a.cmp_reg(14, 13)
@@ -980,13 +1149,8 @@ def emit_crr_solver(a: Asm):
     a.b("crr_init_loop")
     a.label("crr_init_done")
 
-    # Backward induction: i = N - 1 down to 0
-    # x25 = i; x26 = N_even; x27 = N_odd
     a.sub_imm(25, 21, 1)
     a.label("crr_step_loop")
-    # Select payoff slice:
-    # If i is even: base = buf2 + ((N_even - i) / 2) * 8
-    # If i is odd:  base = buf3 + ((N_odd  - i) / 2) * 8
     a.mov_imm64(0, 1)
     a.tst_reg(25, 0)
     a.b_cond(COND_NE, "crr_step_odd")
@@ -1004,24 +1168,23 @@ def emit_crr_solver(a: Asm):
     a.add_reg(12, 12, 1, lsl=3)
 
     a.label("crr_step_body")
-    a.mov(10, 24)               # x10 = V_am
+    a.mov(10, 24)
     a.mov_imm64(2, 0x80000)
-    a.add_reg(11, 24, 2)        # x11 = V_eu
-    a.add_imm(13, 25, 1)        # x13 = count = i + 1
+    a.add_reg(11, 24, 2)
+    a.add_imm(13, 25, 1)
 
-    # --- NEON .2d 4-wide unrolled loop for V_am ---
-    a.mov(14, 13)               # remaining count
-    a.mov(15, 10)               # cur V_am ptr
-    a.mov(16, 12)               # cur Payoff ptr
+    a.mov(14, 13)
+    a.mov(15, 10)
+    a.mov(16, 12)
     a.label("crr_am_vec4")
     a.cmp_imm(14, 4)
     a.b_cond(COND_LT, "crr_am_vec2")
-    a.ldr_q(0, 15, 0)           # V_am[j, j+1]
-    a.ldur_q(1, 15, 8)          # V_am[j+1, j+2]
-    a.ldr_q(2, 15, 16)          # V_am[j+2, j+3]
-    a.ldur_q(3, 15, 24)         # V_am[j+3, j+4]
-    a.ldr_q(4, 16, 0)           # G[j, j+1]
-    a.ldr_q(5, 16, 16)          # G[j+2, j+3]
+    a.ldr_q(0, 15, 0)
+    a.ldur_q(1, 15, 8)
+    a.ldr_q(2, 15, 16)
+    a.ldur_q(3, 15, 24)
+    a.ldr_q(4, 16, 0)
+    a.ldr_q(5, 16, 16)
     a.fmul_2d(0, 0, 16)
     a.fmul_2d(2, 2, 16)
     a.fmla_2d(0, 1, 17)
@@ -1054,15 +1217,14 @@ def emit_crr_solver(a: Asm):
     a.ldr_d(0, 15, 0)
     a.ldr_d(1, 15, 8)
     a.ldr_d(4, 16, 0)
-    a.fmul_d(0, 0, 14)          # d14 = dq
-    a.fmadd_d(0, 1, 13, 0)      # d13 = dp
+    a.fmul_d(0, 0, 14)
+    a.fmadd_d(0, 1, 13, 0)
     a.fmax_d(0, 0, 4)
     a.str_d(0, 15, 0)
     a.label("crr_am_done")
 
-    # --- NEON .2d 4-wide unrolled loop for V_eu ---
     a.mov(14, 13)
-    a.mov(15, 11)               # cur V_eu ptr
+    a.mov(15, 11)
     a.label("crr_eu_vec4")
     a.cmp_imm(14, 4)
     a.b_cond(COND_LT, "crr_eu_vec2")
@@ -1100,15 +1262,14 @@ def emit_crr_solver(a: Asm):
     a.str_d(0, 15, 0)
     a.label("crr_eu_done")
 
-    # Capture Greek stencil nodes at i == 2 and i == 1
     a.cmp_imm(25, 2)
     a.b_cond(COND_NE, "crr_chk_i1")
     a.ldr_d(0, 24, 0)
     a.ldr_d(1, 24, 8)
     a.ldr_d(2, 24, 16)
-    a.str_d_sp(0, 40)           # V20
-    a.str_d_sp(1, 48)           # V21
-    a.str_d_sp(2, 56)           # V22
+    a.str_d_sp(0, 40)
+    a.str_d_sp(1, 48)
+    a.str_d_sp(2, 56)
     a.b("crr_next_i")
 
     a.label("crr_chk_i1")
@@ -1116,8 +1277,8 @@ def emit_crr_solver(a: Asm):
     a.b_cond(COND_NE, "crr_next_i")
     a.ldr_d(0, 24, 0)
     a.ldr_d(1, 24, 8)
-    a.str_d_sp(0, 64)           # V10
-    a.str_d_sp(1, 72)           # V11
+    a.str_d_sp(0, 64)
+    a.str_d_sp(1, 72)
 
     a.label("crr_next_i")
     a.cbz(25, "crr_done")
@@ -1125,68 +1286,71 @@ def emit_crr_solver(a: Asm):
     a.b("crr_step_loop")
 
     a.label("crr_done")
-    # Write outputs to [x20]
-    a.ldr_d(0, 24, 0)           # am_price = V_am[0]
+    a.ldr_d(0, 24, 0)
     a.mov_imm64(1, 0x80000)
     a.add_reg(1, 24, 1)
-    a.ldr_d(1, 1, 0)            # eu_price = V_eu[0]
-    a.fsub_d(2, 0, 1)           # ee_premium = am - eu
+    a.ldr_d(1, 1, 0)
+    a.fsub_d(2, 0, 1)
     a.str_d(0, 20, 0)
     a.str_d(1, 20, 8)
     a.str_d(2, 20, 16)
 
-    # Compute Greeks:
-    # S11 = S0*u, S10 = S0*d
-    # Delta = (V11 - V10) / (S11 - S10)
-    a.ldr_d_sp(3, 24)           # S0
-    a.ldr_d_sp(4, 8)            # u
-    a.ldr_d_sp(5, 16)           # d
-    a.fmul_d(6, 3, 4)           # S11
-    a.fmul_d(7, 3, 5)           # S10
-    a.ldr_d_sp(8, 72)           # V11
-    a.ldr_d_sp(9, 64)           # V10
+    a.ldr_d_sp(3, 24)
+    a.ldr_d_sp(4, 8)
+    a.ldr_d_sp(5, 16)
+    a.fmul_d(6, 3, 4)
+    a.fmul_d(7, 3, 5)
+    a.ldr_d_sp(8, 72)
+    a.ldr_d_sp(9, 64)
     a.fsub_d(10, 8, 9)
     a.fsub_d(11, 6, 7)
-    a.fdiv_d(10, 10, 11)        # Delta
+    a.fdiv_d(10, 10, 11)
     a.str_d(10, 20, 24)
 
-    # Gamma = ((V22 - V21)/(S22 - S21) - (V21 - V20)/(S21 - S20)) / (0.5 * (S22 - S20))
-    # S22 = S11*u, S21 = S0, S20 = S10*d
-    a.fmul_d(6, 6, 4)           # S22
-    a.fmul_d(7, 7, 5)           # S20
-    a.ldr_d_sp(8, 56)           # V22
-    a.ldr_d_sp(9, 48)           # V21
-    a.ldr_d_sp(10, 40)          # V20
-    a.fsub_d(11, 8, 9)          # V22 - V21
-    a.fsub_d(12, 6, 3)          # S22 - S0
-    a.fdiv_d(11, 11, 12)        # slope_hi
-    a.fsub_d(12, 9, 10)         # V21 - V20
-    a.fsub_d(13, 3, 7)          # S0 - S20
-    a.fdiv_d(12, 12, 13)        # slope_lo
+    a.fmul_d(6, 6, 4)
+    a.fmul_d(7, 7, 5)
+    a.ldr_d_sp(8, 56)
+    a.ldr_d_sp(9, 48)
+    a.ldr_d_sp(10, 40)
+    a.fsub_d(11, 8, 9)
+    a.fsub_d(12, 6, 3)
+    a.fdiv_d(11, 11, 12)
+    a.fsub_d(12, 9, 10)
+    a.fsub_d(13, 3, 7)
+    a.fdiv_d(12, 12, 13)
     a.fsub_d(11, 11, 12)
-    a.fsub_d(12, 6, 7)          # S22 - S20
+    a.fsub_d(12, 6, 7)
     a.ldr_d_const(13, "half", 0.5)
     a.fmul_d(12, 12, 13)
-    a.fdiv_d(11, 11, 12)        # Gamma
+    a.fdiv_d(11, 11, 12)
     a.str_d(11, 20, 32)
 
-    # Theta = (V21 - V00) / (2 * dt)
-    a.fsub_d(11, 9, 0)          # V21 - V00
-    a.ldr_d_sp(12, 0)           # dt
-    a.fadd_d(12, 12, 12)        # 2 * dt
-    a.fdiv_d(11, 11, 12)        # Theta
+    a.fsub_d(11, 9, 0)
+    a.ldr_d_sp(12, 0)
+    a.fadd_d(12, 12, 12)
+    a.fdiv_d(11, 11, 12)
     a.str_d(11, 20, 40)
 
-    # Zero comp_residual, psor_iters_avg, and boundary[0..15] (18 doubles at offsets 48..184)
     a.ldr_d_const(0, "zero", 0.0)
     a.movz(1, 48)
     a.label("crr_zero_tail")
     a.cmp_imm(1, REC_OUT_SIZE)
-    a.b_cond(COND_GE, "crr_exit")
+    a.b_cond(COND_GE, "crr_ret_ok")
     a.add_reg(2, 20, 1)
     a.str_d(0, 2, 0)
     a.add_imm(1, 1, 8)
     a.b("crr_zero_tail")
+
+    a.label("crr_ret_ok")
+    a.movz(0, EXIT_OK)
+    a.b("crr_exit")
+
+    a.label("crr_ret_nonfinite")
+    a.movz(0, EXIT_NONFINITE)
+    a.b("crr_exit")
+
+    a.label("crr_ret_domain")
+    a.movz(0, EXIT_DOMAIN)
 
     a.label("crr_exit")
     a.add_sp_imm(31, 96)
@@ -1202,14 +1366,15 @@ def emit_crr_solver(a: Asm):
 
 def emit_trinomial_solver(a: Asm):
     """
-    solve_trinomial(x19=rec_in_ptr, x20=rec_out_ptr, x21=n_steps, x24=scratch_base)
+    solve_trinomial(x19=rec_in_ptr, x20=rec_out_ptr, x21=n_steps, x24=scratch_base) -> x0 (status)
 
-    Symmetric log-space trinomial lattice:
-      dx = max(sigma * sqrt(3 * dt), 2.0 * |nu| * dt)
+    Exact Kamrad-Ritchken log-space trinomial lattice:
+      dx = sigma * sqrt(3 * dt)
       pu = 0.5 * ((sigma^2*dt + nu^2*dt^2)/dx^2 + nu*dt/dx)
       pd = 0.5 * ((sigma^2*dt + nu^2*dt^2)/dx^2 - nu*dt/dx)
       pm = 1 - pu - pd
-    Uses 4-wide NEON .2d (fmul.2d + fmla.2d + fmla.2d + fmax.2d) on contiguous memory!
+    Strictly requires 0 < pu, pm, pd < 1 (guaranteed iff |nu|*sqrt(dt) < sqrt(2)*sigma);
+    otherwise returns EXIT_DOMAIN (6).
     """
     a.label("solve_trinomial")
     a.stp_pre_sp(29, 30, -16)
@@ -1219,7 +1384,7 @@ def emit_trinomial_solver(a: Asm):
     a.stp_d_pre_sp(10, 11, -16)
     a.stp_d_pre_sp(12, 13, -16)
     a.stp_d_pre_sp(14, 15, -16)
-    a.sub_sp_imm(80)  # [0]=dt, [8]=dx, [16]=S0, [24]=K, [32]=V10, [40]=V11, [48]=V12, [56]=dpd, [64]=dpm, [72]=dpu
+    a.sub_sp_imm(80)
 
     a.ldr_d(8, 19, 0)           # S0
     a.ldr_d(9, 19, 8)           # K
@@ -1231,9 +1396,8 @@ def emit_trinomial_solver(a: Asm):
     a.str_d_sp(8, 16)
     a.str_d_sp(9, 24)
 
-    # dt = T / N
     a.ucvtf_d_x(0, 21)
-    a.fdiv_d(14, 13, 0)         # d14 = dt
+    a.fdiv_d(14, 13, 0)         # dt
     a.str_d_sp(14, 0)
 
     # nu = r - q - 0.5 * sigma^2
@@ -1241,119 +1405,115 @@ def emit_trinomial_solver(a: Asm):
     a.ldr_d_const(1, "half", 0.5)
     a.fmul_d(2, 0, 1)           # 0.5 * sig2
     a.fsub_d(3, 10, 11)         # r - q
-    a.fsub_d(3, 3, 2)           # d3 = nu
+    a.fsub_d(3, 3, 2)           # nu
 
-    # dx = max(sigma * sqrt(3 * dt), 2.0 * |nu| * dt)
+    # Exact Kamrad-Ritchken spacing: dx = sigma * sqrt(3 * dt)
     a.ldr_d_const(4, "three", 3.0)
     a.fmul_d(4, 4, 14)
     a.fsqrt_d(4, 4)
-    a.fmul_d(15, 12, 4)         # sigma * sqrt(3 * dt)
-    a.fabs_d(4, 3)
-    a.fmul_d(4, 4, 14)
-    a.fadd_d(4, 4, 4)           # 2 * |nu| * dt
-    a.fmax_d(15, 15, 4)         # d15 = dx
+    a.fmul_d(15, 12, 4)         # dx
     a.str_d_sp(15, 8)
 
     # nu_dt = nu * dt
-    a.fmul_d(4, 3, 14)          # d4 = nu * dt
-    # a_term = (sig2 * dt + nu_dt^2) / (dx * dx)
+    a.fmul_d(4, 3, 14)
     a.fmul_d(5, 0, 14)          # sig2 * dt
     a.fmadd_d(5, 4, 4, 5)       # sig2 * dt + nu_dt^2
     a.fmul_d(6, 15, 15)         # dx^2
-    a.fdiv_d(5, 5, 6)           # d5 = a_term
-    # b_term = nu_dt / dx
-    a.fdiv_d(6, 4, 15)          # d6 = b_term
-    # pu = 0.5 * (a_term + b_term), pd = 0.5 * (a_term - b_term), pm = 1 - pu - pd
+    a.fdiv_d(5, 5, 6)           # a_term
+    a.fdiv_d(6, 4, 15)          # b_term
     a.fadd_d(11, 5, 6)
-    a.fmul_d(11, 11, 1)         # d11 = pu
+    a.fmul_d(11, 11, 1)         # pu
     a.fsub_d(12, 5, 6)
-    a.fmul_d(12, 12, 1)         # d12 = pd
+    a.fmul_d(12, 12, 1)         # pd
     a.ldr_d_const(7, "one", 1.0)
     a.fsub_d(13, 7, 11)
-    a.fsub_d(13, 13, 12)        # d13 = pm
+    a.fsub_d(13, 13, 12)        # pm
 
     # disc = exp(-r * dt)
     a.fneg_d(0, 10)
     a.fmul_d(0, 0, 14)
     a.bl("exp_f64")             # d0 = disc
-    a.fmul_d(12, 0, 12)         # d12 = dpd
-    a.fmul_d(13, 0, 13)         # d13 = dpm
-    a.fmul_d(11, 0, 11)         # d11 = dpu
+
+    # Strict finiteness (0x7FF) on dx, pu, pd, pm, disc -> EXIT_NONFINITE
+    emit_chk_f64_finite(a, 15, 1, 2, "tri_ret_nonfinite")
+    emit_chk_f64_finite(a, 11, 1, 2, "tri_ret_nonfinite")
+    emit_chk_f64_finite(a, 12, 1, 2, "tri_ret_nonfinite")
+    emit_chk_f64_finite(a, 13, 1, 2, "tri_ret_nonfinite")
+    emit_chk_f64_finite(a, 0, 1, 2, "tri_ret_nonfinite")
+
+    # Strict domain guard: 0.0 < pu, pd, pm < 1.0 -> else EXIT_DOMAIN
+    a.ldr_d_const(7, "one", 1.0)
+    for reg in (11, 12, 13):
+        a.fcmp_d_zero(reg)
+        a.b_cond(COND_LE, "tri_ret_domain")
+        a.fcmp_d(reg, 7)
+        a.b_cond(COND_GE, "tri_ret_domain")
+
+    a.fmul_d(12, 0, 12)         # dpd
+    a.fmul_d(13, 0, 13)         # dpm
+    a.fmul_d(11, 0, 11)         # dpu
     a.str_d_sp(12, 56)
     a.str_d_sp(13, 64)
     a.str_d_sp(11, 72)
-    # Broadcast NEON .2d weights: v16=dpd, v17=dpm, v18=dpu
     a.dup_2d(16, 12)
     a.dup_2d(17, 13)
     a.dup_2d(18, 11)
 
-    # Precompute Payoff[0..2*N] at buf2 (+0x100000), and copy to V_am (buf0) and V_eu (buf1)
-    a.add_reg(27, 21, 21)       # x27 = 2 * N
+    a.add_reg(27, 21, 21)       # 2 * N
     a.mov_imm64(1, 0x100000)
-    a.add_reg(28, 24, 1)        # x28 = buf2 (Payoff)
-    a.mov_imm64(1, 0x80000)
-    a.add_reg(25, 24, 1)        # x25 = buf1 (V_eu)
-    a.movz(19, 0)               # reuse x19? Wait: save or don't clobber x19! Use stack/x10? Wait: x19 is caller rec_in_ptr! Don't clobber x19!
-    # Wait: let's NOT touch x19! Undo that line by using x25=k and recomputing buf1 ptr cleanly!
-    a.words.pop()               # pop movz(19, 0)
-    a.words.pop()               # pop add_reg(25, 24, 1)
-    a.words.pop()               # pop mov_imm64(1, 0x80000)
-
-    a.movz(25, 0)               # x25 = k = 0 .. 2*N
+    a.add_reg(28, 24, 1)        # buf2 (Payoff)
+    a.movz(25, 0)               # k = 0 .. 2*N
     a.label("tri_fill_loop")
     a.cmp_reg(25, 27)
     a.b_cond(COND_GT, "tri_fill_done")
-    a.sub_reg(0, 25, 21)        # k - N
+    a.sub_reg(0, 25, 21)
     a.scvtf_d_x(0, 0)
-    a.fmul_d(0, 0, 15)          # (k - N) * dx
+    a.fmul_d(0, 0, 15)
     a.bl("exp_f64")
-    a.fmul_d(0, 8, 0)           # S
+    a.fmul_d(0, 8, 0)
     a.cbnz(26, "tri_pay_call")
-    a.fsub_d(0, 9, 0)           # K - S
+    a.fsub_d(0, 9, 0)
     a.b("tri_pay_max")
     a.label("tri_pay_call")
-    a.fsub_d(0, 0, 9)           # S - K
+    a.fsub_d(0, 0, 9)
     a.label("tri_pay_max")
     a.ldr_d_const(1, "zero", 0.0)
     a.fmax_d(0, 0, 1)
-    a.str_d_idx(0, 28, 25)      # Payoff[k]
-    a.str_d_idx(0, 24, 25)      # V_am[k]
+    a.str_d_idx(0, 28, 25)
+    a.str_d_idx(0, 24, 25)
     a.mov_imm64(2, 0x80000)
     a.add_reg(2, 24, 2)
-    a.str_d_idx(0, 2, 25)       # V_eu[k]
+    a.str_d_idx(0, 2, 25)
     a.add_imm(25, 25, 1)
     a.b("tri_fill_loop")
     a.label("tri_fill_done")
 
-    # Reload scalar weights d12=dpd, d13=dpm, d11=dpu (preserved across exp_f64!)
-    # Backward induction: i = N - 1 down to 0
     a.sub_imm(25, 21, 1)
     a.label("tri_step_loop")
     a.add_reg(13, 25, 25)
-    a.add_imm(13, 13, 1)        # count = 2*i + 1
-    a.sub_reg(1, 21, 25)        # offset = N - i
-    a.add_reg(12, 28, 1, lsl=3) # Payoff + (N - i)*8
+    a.add_imm(13, 13, 1)
+    a.sub_reg(1, 21, 25)
+    a.add_reg(12, 28, 1, lsl=3)
 
-    # --- NEON .2d 4-wide unrolled loop for V_am ---
     a.mov(14, 13)
-    a.mov(15, 24)               # V_am
-    a.mov(16, 12)               # Payoff slice
+    a.mov(15, 24)
+    a.mov(16, 12)
     a.label("tri_am_vec4")
     a.cmp_imm(14, 4)
     a.b_cond(COND_LT, "tri_am_vec2")
-    a.ldr_q(0, 15, 0)           # V[j, j+1]
-    a.ldur_q(1, 15, 8)          # V[j+1, j+2]
-    a.ldr_q(2, 15, 16)          # V[j+2, j+3]
-    a.ldur_q(3, 15, 24)         # V[j+3, j+4]
-    a.ldr_q(4, 15, 32)          # V[j+4, j+5]
-    a.ldr_q(5, 16, 0)           # G[j, j+1]
-    a.ldr_q(6, 16, 16)          # G[j+2, j+3]
-    a.fmul_2d(0, 0, 16)         # dpd * V[j..j+1]
-    a.fmul_2d(7, 2, 16)         # dpd * V[j+2..j+3]
-    a.fmla_2d(0, 1, 17)         # + dpm * V[j+1..j+2]
-    a.fmla_2d(7, 3, 17)         # + dpm * V[j+3..j+4]
-    a.fmla_2d(0, 2, 18)         # + dpu * V[j+2..j+3]
-    a.fmla_2d(7, 4, 18)         # + dpu * V[j+4..j+5]
+    a.ldr_q(0, 15, 0)
+    a.ldur_q(1, 15, 8)
+    a.ldr_q(2, 15, 16)
+    a.ldur_q(3, 15, 24)
+    a.ldr_q(4, 15, 32)
+    a.ldr_q(5, 16, 0)
+    a.ldr_q(6, 16, 16)
+    a.fmul_2d(0, 0, 16)
+    a.fmul_2d(7, 2, 16)
+    a.fmla_2d(0, 1, 17)
+    a.fmla_2d(7, 3, 17)
+    a.fmla_2d(0, 2, 18)
+    a.fmla_2d(7, 4, 18)
     a.fmax_2d(0, 0, 5)
     a.fmax_2d(7, 7, 6)
     a.str_q(0, 15, 0)
@@ -1385,14 +1545,13 @@ def emit_trinomial_solver(a: Asm):
     a.ldr_d(1, 15, 8)
     a.ldr_d(2, 15, 16)
     a.ldr_d(5, 16, 0)
-    a.fmul_d(0, 0, 12)          # dpd
-    a.fmadd_d(0, 1, 13, 0)      # dpm
-    a.fmadd_d(0, 2, 11, 0)      # dpu
+    a.fmul_d(0, 0, 12)
+    a.fmadd_d(0, 1, 13, 0)
+    a.fmadd_d(0, 2, 11, 0)
     a.fmax_d(0, 0, 5)
     a.str_d(0, 15, 0)
     a.label("tri_am_done")
 
-    # --- NEON .2d 4-wide unrolled loop for V_eu ---
     a.mov(14, 13)
     a.mov_imm64(15, 0x80000)
     a.add_reg(15, 24, 15)
@@ -1440,7 +1599,6 @@ def emit_trinomial_solver(a: Asm):
     a.str_d(0, 15, 0)
     a.label("tri_eu_done")
 
-    # Capture Greek stencil at i == 1: V10, V11, V12
     a.cmp_imm(25, 1)
     a.b_cond(COND_NE, "tri_next_i")
     a.ldr_d(0, 24, 0)
@@ -1456,33 +1614,30 @@ def emit_trinomial_solver(a: Asm):
     a.b("tri_step_loop")
 
     a.label("tri_done")
-    a.ldr_d(0, 24, 0)           # am_price
+    a.ldr_d(0, 24, 0)
     a.mov_imm64(1, 0x80000)
     a.add_reg(1, 24, 1)
-    a.ldr_d(1, 1, 0)            # eu_price
-    a.fsub_d(2, 0, 1)           # ee_premium
+    a.ldr_d(1, 1, 0)
+    a.fsub_d(2, 0, 1)
     a.str_d(0, 20, 0)
     a.str_d(1, 20, 8)
     a.str_d(2, 20, 16)
 
-    # S_up = S0 * exp(dx), S_dn = S0 * exp(-dx)
-    a.fmov_d(9, 0)              # save V00 in d9
-    a.ldr_d_sp(0, 8)            # dx
-    a.bl("exp_f64")             # d0 = exp(dx)
-    a.ldr_d_sp(3, 16)           # S0
-    a.fmul_d(10, 3, 0)          # d10 = S_up
-    a.fdiv_d(11, 3, 0)          # d11 = S_dn
-    a.ldr_d_sp(4, 32)           # V10
-    a.ldr_d_sp(5, 40)           # V11
-    a.ldr_d_sp(6, 48)           # V12
+    a.fmov_d(9, 0)
+    a.ldr_d_sp(0, 8)
+    a.bl("exp_f64")
+    a.ldr_d_sp(3, 16)
+    a.fmul_d(10, 3, 0)
+    a.fdiv_d(11, 3, 0)
+    a.ldr_d_sp(4, 32)
+    a.ldr_d_sp(5, 40)
+    a.ldr_d_sp(6, 48)
 
-    # Delta = (V12 - V10) / (S_up - S_dn)
     a.fsub_d(7, 6, 4)
     a.fsub_d(8, 10, 11)
     a.fdiv_d(7, 7, 8)
     a.str_d(7, 20, 24)
 
-    # Gamma = ((V12 - V11)/(S_up - S0) - (V11 - V10)/(S0 - S_dn)) / (0.5*(S_up - S_dn))
     a.fsub_d(12, 6, 5)
     a.fsub_d(13, 10, 3)
     a.fdiv_d(12, 12, 13)
@@ -1495,22 +1650,31 @@ def emit_trinomial_solver(a: Asm):
     a.fdiv_d(12, 12, 8)
     a.str_d(12, 20, 32)
 
-    # Theta = (V11 - V00) / dt
     a.fsub_d(12, 5, 9)
-    a.ldr_d_sp(13, 0)           # dt
+    a.ldr_d_sp(13, 0)
     a.fdiv_d(12, 12, 13)
     a.str_d(12, 20, 40)
 
-    # Zero tail
     a.ldr_d_const(0, "zero", 0.0)
     a.movz(1, 48)
     a.label("tri_zero_tail")
     a.cmp_imm(1, REC_OUT_SIZE)
-    a.b_cond(COND_GE, "tri_exit")
+    a.b_cond(COND_GE, "tri_ret_ok")
     a.add_reg(2, 20, 1)
     a.str_d(0, 2, 0)
     a.add_imm(1, 1, 8)
     a.b("tri_zero_tail")
+
+    a.label("tri_ret_ok")
+    a.movz(0, EXIT_OK)
+    a.b("tri_exit")
+
+    a.label("tri_ret_nonfinite")
+    a.movz(0, EXIT_NONFINITE)
+    a.b("tri_exit")
+
+    a.label("tri_ret_domain")
+    a.movz(0, EXIT_DOMAIN)
 
     a.label("tri_exit")
     a.add_sp_imm(31, 80)
@@ -1526,23 +1690,25 @@ def emit_trinomial_solver(a: Asm):
 
 def emit_cn_psor_solver(a: Asm):
     """
-    solve_cn_psor(x19=rec_in_ptr, x20=rec_out_ptr, x21=n_steps, x22=m_space, x23=max_psor_iter, x24=scratch_base)
+    solve_cn_psor(x19=rec_in_ptr, x20=rec_out_ptr, x21=n_steps, x22=m_space, x23=max_psor_iter, x24=scratch_base) -> x0
 
-    Crank-Nicolson Log-Price PDE with PSOR complementarity solver:
-      - Log-price grid centered at x_0 = ln(S0/K), half-width L = 6*sigma*sqrt(T) + |r - q|*T + 0.5
-      - NEON .2d vectorized RHS assembly and complementarity residual `max |min(V - g, -LV)|`
-      - PSOR projected Gauss-Seidel free-boundary LCP solve (tol = 1e-12)
-      - Exact Thomas tridiagonal European solve on same grid
-      - 16-point optimal early-exercise boundary S*(t_k) for k = 0..15
+    Single-contract Crank-Nicolson Log-Price PDE with PSOR complementarity solver:
+      - Strict M-matrix / cell-Peclet check (a <= 0, c <= 0, b > 0, b + a + c > 0)
+      - 2-instruction critical-path PSOR reformulation (w0 = 1-omega, wr = omega/b, wa = -omega*a/b, wc = -omega*c/b)
+      - Pre-inverted Thomas pivots inv_denom[i] = 1/(b - a*c_prime[i-1]) (zero divisions inside time loop!)
+      - Explicit EXIT_CONVERGENCE (9) on PSOR non-convergence & EXIT_NONFINITE (5) on NaN/Inf
+      - Smooth-pasting sub-grid free-boundary S*(t_k) interpolation via extract_boundary_strided
     Scratch layout:
-      buf0 (+0x00000): V_am[0..M]
-      buf1 (+0x80000): V_eu[0..M]
-      buf2 (+0x100000): G[0..M]
-      buf3 (+0x180000): S_grid[0..M]
-           (+0x188000): rhs_am[0..M]
-           (+0x190000): rhs_eu[0..M]
-           (+0x198000): c_prime[0..M]
-           (+0x1A0000): d_prime[0..M]
+      +0x00000: V_am[0..M]
+      +0x80000: V_eu[0..M]
+      +0x100000: G[0..M]
+      +0x180000: S_grid[0..M]
+      +0x188000: rhs_am[0..M]
+      +0x190000: rhs_eu[0..M]
+      +0x198000: c_prime[0..M]
+      +0x1A0000: d_prime[0..M]
+      +0x1A8000: inv_denom[0..M]
+      +0x1B0000: scratch vec reduction temp (16B)
     """
     a.label("solve_cn_psor")
     a.stp_pre_sp(29, 30, -16)
@@ -1552,13 +1718,13 @@ def emit_cn_psor_solver(a: Asm):
     a.stp_d_pre_sp(10, 11, -16)
     a.stp_d_pre_sp(12, 13, -16)
     a.stp_d_pre_sp(14, 15, -16)
-    # Local stack frame: 160 bytes
-    # [0]=dt, [8]=dx, [16]=a, [24]=b, [32]=c, [40]=inv_b, [48]=omega
-    # [56]=neg_a, [64]=two_minus_b, [72]=neg_c, [80]=inv_dt
-    # [88]=max_comp_res, [96]=total_psor_iters (uint64), [104]=V_prev_center
-    # [112]=opt_type (uint64), [120]=next_k (int64), [128]=S_min, [136]=S_max
-    # [144]=r, [152]=q
-    a.sub_sp_imm(160)
+    # Local stack frame: 192 bytes
+    # [0]=dt, [8]=dx, [16]=a, [24]=b, [32]=c, [40]=w0, [48]=wr, [56]=wa, [64]=wc
+    # [72]=neg_a, [80]=two_minus_b, [88]=neg_c, [96]=inv_dt
+    # [104]=max_comp_res, [112]=total_psor_iters, [120]=V_prev_center
+    # [128]=opt_type, [136]=next_k, [144]=S_min, [152]=S_max
+    # [160]=r, [168]=q, [176]=K, [184]=omega
+    a.sub_sp_imm(192)
 
     a.ldr_d(8, 19, 0)           # S0
     a.ldr_d(9, 19, 8)           # K
@@ -1568,18 +1734,18 @@ def emit_cn_psor_solver(a: Asm):
     a.ldr_d(13, 19, 40)         # T
     a.ldr_x(0, 19, 48)          # opt_type
     a.ldr_d(14, 19, 56)         # omega
-    a.str_x_sp(0, 112)
-    a.str_d_sp(14, 48)
-    a.str_d_sp(10, 144)
-    a.str_d_sp(11, 152)
+    a.str_x_sp(0, 128)
+    a.str_d_sp(14, 184)
+    a.str_d_sp(10, 160)
+    a.str_d_sp(11, 168)
+    a.str_d_sp(9, 176)
 
-    # Zero outputs boundary[0..15] up front
     a.ldr_d_const(0, "zero", 0.0)
-    a.str_d_sp(0, 88)           # max_comp_res = 0.0
+    a.str_d_sp(0, 104)          # max_comp_res = 0.0
     a.movz(1, 0)
-    a.str_x_sp(1, 96)           # total_psor_iters = 0
+    a.str_x_sp(1, 112)          # total_psor_iters = 0
     a.movz(1, 15)
-    a.str_x_sp(1, 120)          # next_k = 15
+    a.str_x_sp(1, 136)          # next_k = 15
     a.movz(1, 64)
     a.label("pde_zero_b")
     a.cmp_imm(1, REC_OUT_SIZE)
@@ -1590,20 +1756,19 @@ def emit_cn_psor_solver(a: Asm):
     a.b("pde_zero_b")
     a.label("pde_zero_b_done")
 
-    # dt = T / N, inv_dt = 1 / dt
     a.ucvtf_d_x(0, 21)
-    a.fdiv_d(14, 13, 0)         # d14 = dt
+    a.fdiv_d(14, 13, 0)         # dt
     a.str_d_sp(14, 0)
     a.ldr_d_const(1, "one", 1.0)
-    a.fdiv_d(1, 1, 14)
-    a.str_d_sp(1, 80)
+    a.fdiv_d(1, 1, 14)          # inv_dt
+    a.str_d_sp(1, 96)
 
     # x0 = log(S0 / K)
     a.fdiv_d(0, 8, 9)
     a.bl("log_f64")
-    a.fmov_d(15, 0)             # d15 = x0
+    a.fmov_d(15, 0)             # x0
 
-    # L = 6.0 * sigma * sqrt(T) + |r - q| * T + 0.5
+    # L = 6*sigma*sqrt(T) + |r-q|*T + 0.5; dx = 2*L/M
     a.fsqrt_d(0, 13)
     a.fmul_d(0, 12, 0)
     a.ldr_d_const(1, "six", 6.0)
@@ -1612,32 +1777,128 @@ def emit_cn_psor_solver(a: Asm):
     a.fabs_d(1, 1)
     a.fmadd_d(0, 1, 13, 0)
     a.ldr_d_const(1, "half", 0.5)
-    a.fadd_d(0, 0, 1)           # d0 = L
-
-    # dx = 2 * L / M
-    a.fadd_d(1, 0, 0)           # 2 * L
-    a.ucvtf_d_x(2, 22)          # M
-    a.fdiv_d(1, 1, 2)           # d1 = dx
+    a.fadd_d(0, 0, 1)
+    a.fadd_d(1, 0, 0)
+    a.ucvtf_d_x(2, 22)
+    a.fdiv_d(1, 1, 2)           # dx
     a.str_d_sp(1, 8)
 
-    # Build S_grid[i] = K * exp(x0 + (i - M/2)*dx), G[i], V_am[i], V_eu[i] for i = 0..M
-    a.lsr_imm(26, 22, 1)        # x26 = M / 2
-    a.movz(25, 0)               # i = 0
+    # Compute a, b, c and validate M-matrix / cell-Peclet BEFORE grid build!
+    a.fmul_d(0, 12, 12)         # sig2
+    a.ldr_d_const(4, "half", 0.5)
+    a.fmul_d(2, 0, 4)           # 0.5 * sig2
+    a.fsub_d(3, 10, 11)         # r - q
+    a.fsub_d(3, 3, 2)           # nu
+    a.fmul_d(5, 1, 1)           # dx^2
+    a.fdiv_d(6, 2, 5)           # 0.5*sig2/dx^2
+    a.fmul_d(7, 3, 4)           # 0.5*nu
+    a.fdiv_d(7, 7, 1)           # 0.5*nu/dx
+    a.fsub_d(2, 6, 7)           # alpha
+    a.fadd_d(3, 6, 7)           # gamma
+    a.fdiv_d(6, 0, 5)
+    a.fadd_d(6, 6, 10)
+    a.fneg_d(6, 6)              # beta
+
+    a.fmul_d(7, 14, 4)          # 0.5*dt
+    a.fneg_d(5, 7)              # -0.5*dt
+    a.fmul_d(2, 5, 2)           # a
+    a.ldr_d_const(4, "one", 1.0)
+    a.fmadd_d(6, 5, 6, 4)       # b
+    a.fmul_d(3, 5, 3)           # c
+
+    emit_chk_f64_finite(a, 1, 0, 1, "pde_ret_nonfinite")
+    emit_chk_f64_finite(a, 2, 0, 1, "pde_ret_nonfinite")
+    emit_chk_f64_finite(a, 6, 0, 1, "pde_ret_nonfinite")
+    emit_chk_f64_finite(a, 3, 0, 1, "pde_ret_nonfinite")
+
+    # Strict M-matrix / cell-Peclet check: a <= 0, c <= 0, b > 0, b + a + c > 0
+    a.fcmp_d_zero(2)
+    a.b_cond(COND_GT, "pde_ret_domain")
+    a.fcmp_d_zero(3)
+    a.b_cond(COND_GT, "pde_ret_domain")
+    a.fcmp_d_zero(6)
+    a.b_cond(COND_LE, "pde_ret_domain")
+    a.fadd_d(7, 6, 2)
+    a.fadd_d(7, 7, 3)           # b + a + c
+    a.fcmp_d_zero(7)
+    a.b_cond(COND_LE, "pde_ret_domain")
+
+    # Precompute algebraic PSOR critical-path weights:
+    # w0 = 1 - omega, wr = omega / b, wa = -wr * a, wc = -wr * c
+    a.ldr_d_sp(5, 184)          # omega
+    a.fsub_d(7, 4, 5)           # w0 = 1 - omega
+    a.fdiv_d(5, 5, 6)           # wr = omega / b
+    a.fmul_d(0, 5, 2)
+    a.fneg_d(0, 0)              # wa = -wr * a
+    a.fmul_d(1, 5, 3)
+    a.fneg_d(1, 1)              # wc = -wr * c
+    a.str_d_sp(2, 16)           # a
+    a.str_d_sp(6, 24)           # b
+    a.str_d_sp(3, 32)           # c
+    a.str_d_sp(7, 40)           # w0
+    a.str_d_sp(5, 48)           # wr
+    a.str_d_sp(0, 56)           # wa
+    a.str_d_sp(1, 64)           # wc
+
+    a.fneg_d(0, 2)              # neg_a
+    a.ldr_d_const(1, "two", 2.0)
+    a.fsub_d(1, 1, 6)           # two_minus_b
+    a.fneg_d(4, 3)              # neg_c
+    a.str_d_sp(0, 72)
+    a.str_d_sp(1, 80)
+    a.str_d_sp(4, 88)
+
+    a.dup_2d(16, 0)             # neg_a
+    a.dup_2d(17, 1)             # two_minus_b
+    a.dup_2d(18, 4)             # neg_c
+    a.dup_2d(19, 2)             # a
+    a.dup_2d(20, 6)             # b
+    a.dup_2d(21, 3)             # c
+    a.ldr_d_sp(0, 96)
+    a.dup_2d(22, 0)             # inv_dt
+
+    # Precompute Thomas c_prime[1..M-1] (+0x198000) and inv_denom[1..M-1] (+0x1A8000)
+    a.mov_imm64(0, 0x198000)
+    a.add_reg(10, 24, 0)        # c_prime
+    a.mov_imm64(0, 0x1A8000)
+    a.add_reg(11, 24, 0)        # inv_denom
+    a.ldr_d_const(4, "one", 1.0)
+    a.fdiv_d(5, 4, 6)           # inv_denom[1] = 1 / b
+    a.str_d(5, 11, 8)
+    a.fmul_d(0, 3, 5)           # c_prime[1] = c * inv_denom[1]
+    a.str_d(0, 10, 8)
+    a.movz(12, 2)
+    a.sub_imm(13, 22, 1)
+    a.label("pde_thomas_cp")
+    a.cmp_reg(12, 13)
+    a.b_cond(COND_GT, "pde_thomas_cp_done")
+    a.fmsub_d(1, 2, 0, 6)       # denom = b - a * c_prime[i-1]
+    a.fdiv_d(5, 4, 1)           # inv_denom[i] = 1 / denom
+    a.str_d_idx(5, 11, 12)
+    a.fmul_d(0, 3, 5)           # c_prime[i] = c * inv_denom[i]
+    a.str_d_idx(0, 10, 12)
+    a.add_imm(12, 12, 1)
+    a.b("pde_thomas_cp")
+    a.label("pde_thomas_cp_done")
+
+    # Build S_grid, G, V_am, V_eu
+    a.lsr_imm(26, 22, 1)        # i0 = M / 2
+    a.movz(25, 0)
     a.mov_imm64(1, 0x100000)
-    a.add_reg(27, 24, 1)        # x27 = G
+    a.add_reg(27, 24, 1)        # G
     a.mov_imm64(1, 0x180000)
-    a.add_reg(28, 24, 1)        # x28 = S_grid
+    a.add_reg(28, 24, 1)        # S_grid
     a.label("pde_grid_loop")
     a.cmp_reg(25, 22)
     a.b_cond(COND_GT, "pde_grid_done")
-    a.sub_reg(0, 25, 26)        # i - M/2
+    a.sub_reg(0, 25, 26)
     a.scvtf_d_x(0, 0)
-    a.ldr_d_sp(1, 8)            # dx
-    a.fmadd_d(0, 0, 1, 15)      # x_i = x0 + (i - M/2)*dx
+    a.ldr_d_sp(1, 8)
+    a.fmadd_d(0, 0, 1, 15)
     a.bl("exp_f64")
-    a.fmul_d(0, 9, 0)           # S_i = K * exp(x_i)
-    a.str_d_idx(0, 28, 25)      # S_grid[i]
-    a.ldr_x_sp(1, 112)          # opt_type
+    a.fmul_d(0, 9, 0)
+    a.str_d_idx(0, 28, 25)
+    a.ldr_x_sp(1, 128)
     a.cbnz(1, "pde_g_call")
     a.fsub_d(0, 9, 0)
     a.b("pde_g_max")
@@ -1646,125 +1907,54 @@ def emit_cn_psor_solver(a: Asm):
     a.label("pde_g_max")
     a.ldr_d_const(1, "zero", 0.0)
     a.fmax_d(0, 0, 1)
-    a.str_d_idx(0, 27, 25)      # G[i]
-    a.str_d_idx(0, 24, 25)      # V_am[i]
+    a.str_d_idx(0, 27, 25)
+    a.str_d_idx(0, 24, 25)
     a.mov_imm64(2, 0x80000)
     a.add_reg(2, 24, 2)
-    a.str_d_idx(0, 2, 25)       # V_eu[i]
+    a.str_d_idx(0, 2, 25)
     a.add_imm(25, 25, 1)
     a.b("pde_grid_loop")
     a.label("pde_grid_done")
 
-    # Save S_min = S_grid[0], S_max = S_grid[M]
     a.ldr_d(0, 28, 0)
-    a.str_d_sp(0, 128)
+    a.str_d_sp(0, 144)          # S_min
     a.ldr_d_idx(0, 28, 22)
-    a.str_d_sp(0, 136)
+    a.str_d_sp(0, 152)          # S_max
 
-    # Compute Crank-Nicolson tridiagonal coefficients:
-    # nu = r - q - 0.5*sig^2
-    # alpha = 0.5*sig^2/dx^2 - 0.5*nu/dx
-    # beta  = -sig^2/dx^2 - r
-    # gamma = 0.5*sig^2/dx^2 + 0.5*nu/dx
-    # a = -0.5*dt*alpha, b = 1 - 0.5*dt*beta, c = -0.5*dt*gamma
-    a.fmul_d(0, 12, 12)         # sig2
-    a.ldr_d_const(1, "half", 0.5)
-    a.fmul_d(2, 0, 1)           # 0.5 * sig2
-    a.fsub_d(3, 10, 11)         # r - q
-    a.fsub_d(3, 3, 2)           # d3 = nu
-    a.ldr_d_sp(4, 8)            # dx
-    a.fmul_d(5, 4, 4)           # dx^2
-    a.fdiv_d(6, 2, 5)           # 0.5*sig2/dx^2
-    a.fmul_d(7, 3, 1)           # 0.5*nu
-    a.fdiv_d(7, 7, 4)           # 0.5*nu/dx
-    a.fsub_d(2, 6, 7)           # alpha
-    a.fadd_d(3, 6, 7)           # gamma
-    a.fdiv_d(6, 0, 5)           # sig2/dx^2
-    a.fadd_d(6, 6, 10)          # sig2/dx^2 + r
-    a.fneg_d(6, 6)              # beta = -(sig2/dx^2 + r)
+    # Keep PSOR weights in callee-saved d8..d11 during time loop!
+    a.ldr_d_sp(8, 40)           # d8 = w0
+    a.ldr_d_sp(9, 48)           # d9 = wr
+    a.ldr_d_sp(10, 56)          # d10 = wa
+    a.ldr_d_sp(11, 64)          # d11 = wc
+    a.ldr_d_const(15, "psor_tol", 1e-12)
 
-    a.fmul_d(7, 14, 1)          # 0.5 * dt
-    a.fneg_d(5, 7)              # -0.5 * dt
-    a.fmul_d(2, 5, 2)           # a = -0.5 * dt * alpha
-    a.ldr_d_const(4, "one", 1.0)
-    a.fmadd_d(6, 5, 6, 4)       # b = 1 - 0.5 * dt * beta
-    a.fmul_d(3, 5, 3)           # c = -0.5 * dt * gamma
-    a.fdiv_d(5, 4, 6)           # inv_b = 1 / b
-
-    a.str_d_sp(2, 16)           # a
-    a.str_d_sp(6, 24)           # b
-    a.str_d_sp(3, 32)           # c
-    a.str_d_sp(5, 40)           # inv_b
-
-    a.fneg_d(0, 2)              # neg_a
-    a.ldr_d_const(1, "two", 2.0)
-    a.fsub_d(1, 1, 6)           # two_minus_b
-    a.fneg_d(4, 3)              # neg_c
-    a.str_d_sp(0, 56)
-    a.str_d_sp(1, 64)
-    a.str_d_sp(4, 72)
-
-    # Broadcast NEON .2d vectors:
-    # v16 = neg_a, v17 = two_minus_b, v18 = neg_c
-    # v19 = a, v20 = b, v21 = c, v22 = inv_dt
-    a.dup_2d(16, 0)
-    a.dup_2d(17, 1)
-    a.dup_2d(18, 4)
-    a.dup_2d(19, 2)
-    a.dup_2d(20, 6)
-    a.dup_2d(21, 3)
-    a.ldr_d_sp(0, 80)
-    a.dup_2d(22, 0)
-
-    # Precompute Thomas c_prime[1..M-1] (constant across all N time steps!) at +0x198000
-    # c_prime[1] = c / b
-    # for i = 2..M-1: c_prime[i] = c / (b - a * c_prime[i-1])
-    a.mov_imm64(0, 0x198000)
-    a.add_reg(10, 24, 0)        # c_prime
-    a.fdiv_d(0, 3, 6)           # c / b
-    a.str_d(0, 10, 8)           # c_prime[1]
-    a.movz(11, 2)
-    a.sub_imm(12, 22, 1)        # M - 1
-    a.label("pde_thomas_cp")
-    a.cmp_reg(11, 12)
-    a.b_cond(COND_GT, "pde_thomas_cp_done")
-    a.fmsub_d(1, 2, 0, 6)       # denom = b - a * c_prime[i-1]
-    a.fdiv_d(0, 3, 1)           # c / denom
-    a.str_d_idx(0, 10, 11)
-    a.add_imm(11, 11, 1)
-    a.b("pde_thomas_cp")
-    a.label("pde_thomas_cp_done")
-
-    # Time stepping loop: n = 1 .. N (x25 = n)
     a.movz(25, 1)
     a.label("pde_time_loop")
     a.cmp_reg(25, 21)
     a.b_cond(COND_GT, "pde_time_done")
 
-    # Save V_am[M/2] at step n == N (before final step) for Theta = -(V^N - V^{N-1})/dt
     a.cmp_reg(25, 21)
     a.b_cond(COND_NE, "pde_skip_save_prev")
-    a.ldr_d_idx(0, 24, 26)      # V_am[M/2] at n-1
-    a.str_d_sp(0, 104)
+    a.ldr_d_idx(0, 24, 26)
+    a.str_d_sp(0, 120)
     a.label("pde_skip_save_prev")
 
-    # 1. NEON .2d vectorized RHS assembly for V_am -> rhs_am (+0x188000) and V_eu -> rhs_eu (+0x190000)
-    # Interior i = 1 .. M-1 (count = M - 1, always odd since M is even)
+    # 1. NEON .2d RHS assembly for V_am and V_eu
     a.mov_imm64(0, 0x188000)
-    a.add_reg(10, 24, 0)        # rhs_am
-    a.add_imm(10, 10, 8)        # &rhs_am[1]
-    a.mov(11, 24)               # &V_am[0]
-    a.sub_imm(12, 22, 1)        # count = M - 1
+    a.add_reg(10, 24, 0)
+    a.add_imm(10, 10, 8)
+    a.mov(11, 24)
+    a.sub_imm(12, 22, 1)
     a.label("pde_rhs_am_vec")
     a.cmp_imm(12, 2)
     a.b_cond(COND_LT, "pde_rhs_am_tail")
-    a.ldr_q(0, 11, 0)           # V[i-1, i]
-    a.ldur_q(1, 11, 8)          # V[i, i+1]
-    a.ldr_q(2, 11, 16)          # V[i+1, i+2]
-    a.fmul_2d(0, 0, 16)         # neg_a * V[i-1..i]
-    a.fmla_2d(0, 1, 17)         # + (2-b) * V[i..i+1]
-    a.fmla_2d(0, 2, 18)         # + neg_c * V[i+1..i+2]
-    a.stur_q(0, 10, 0)          # rhs_am[i..i+1] (8-byte aligned)
+    a.ldr_q(0, 11, 0)
+    a.ldur_q(1, 11, 8)
+    a.ldr_q(2, 11, 16)
+    a.fmul_2d(0, 0, 16)
+    a.fmla_2d(0, 1, 17)
+    a.fmla_2d(0, 2, 18)
+    a.stur_q(0, 10, 0)
     a.add_imm(11, 11, 16)
     a.add_imm(10, 10, 16)
     a.sub_imm(12, 12, 2)
@@ -1774,21 +1964,20 @@ def emit_cn_psor_solver(a: Asm):
     a.ldr_d(0, 11, 0)
     a.ldr_d(1, 11, 8)
     a.ldr_d(2, 11, 16)
-    a.ldr_d_sp(3, 56)           # neg_a
-    a.ldr_d_sp(4, 64)           # two_minus_b
-    a.ldr_d_sp(5, 72)           # neg_c
+    a.ldr_d_sp(3, 72)
+    a.ldr_d_sp(4, 80)
+    a.ldr_d_sp(5, 88)
     a.fmul_d(0, 0, 3)
     a.fmadd_d(0, 1, 4, 0)
     a.fmadd_d(0, 2, 5, 0)
     a.str_d(0, 10, 0)
     a.label("pde_rhs_am_done")
 
-    # Same NEON .2d vectorized RHS assembly for V_eu -> rhs_eu (+0x190000)
     a.mov_imm64(0, 0x190000)
     a.add_reg(10, 24, 0)
     a.add_imm(10, 10, 8)
     a.mov_imm64(0, 0x80000)
-    a.add_reg(11, 24, 0)        # &V_eu[0]
+    a.add_reg(11, 24, 0)
     a.sub_imm(12, 22, 1)
     a.label("pde_rhs_eu_vec")
     a.cmp_imm(12, 2)
@@ -1809,9 +1998,9 @@ def emit_cn_psor_solver(a: Asm):
     a.ldr_d(0, 11, 0)
     a.ldr_d(1, 11, 8)
     a.ldr_d(2, 11, 16)
-    a.ldr_d_sp(3, 56)
-    a.ldr_d_sp(4, 64)
-    a.ldr_d_sp(5, 72)
+    a.ldr_d_sp(3, 72)
+    a.ldr_d_sp(4, 80)
+    a.ldr_d_sp(5, 88)
     a.fmul_d(0, 0, 3)
     a.fmadd_d(0, 1, 4, 0)
     a.fmadd_d(0, 2, 5, 0)
@@ -1820,15 +2009,14 @@ def emit_cn_psor_solver(a: Asm):
 
     # 2. Boundary conditions at tau = n * dt
     a.ucvtf_d_x(0, 25)
-    a.ldr_d_sp(1, 0)            # dt
-    a.fmul_d(14, 0, 1)          # d14 = tau
-    # exp(-r * tau) -> d12, exp(-q * tau) -> d13
-    a.ldr_d_sp(0, 144)          # r
+    a.ldr_d_sp(1, 0)
+    a.fmul_d(14, 0, 1)          # tau
+    a.ldr_d_sp(0, 160)          # r
     a.fneg_d(0, 0)
     a.fmul_d(0, 0, 14)
     a.bl("exp_f64")
     a.fmov_d(12, 0)             # disc_r
-    a.ldr_d_sp(0, 152)          # q
+    a.ldr_d_sp(0, 168)          # q
     a.fneg_d(0, 0)
     a.fmul_d(0, 0, 14)
     a.bl("exp_f64")
@@ -1836,42 +2024,35 @@ def emit_cn_psor_solver(a: Asm):
 
     a.mov_imm64(10, 0x80000)
     a.add_reg(10, 24, 10)       # V_eu
-    a.ldr_x_sp(0, 112)          # opt_type
+    a.ldr_d_sp(5, 176)          # K
+    a.ldr_x_sp(0, 128)          # opt_type
     a.cbnz(0, "pde_bc_call")
-    # Put BCs:
-    # V_am[0] = G[0], V_am[M] = 0
-    # V_eu[0] = max(K*disc_r - S_min*disc_q, 0), V_eu[M] = 0
-    a.ldr_d(0, 27, 0)           # G[0]
+    a.ldr_d(0, 27, 0)
     a.str_d(0, 24, 0)
     a.ldr_d_const(1, "zero", 0.0)
     a.str_d_idx(1, 24, 22)
-    a.fmul_d(2, 9, 12)          # K * disc_r
-    a.ldr_d_sp(3, 128)          # S_min
-    a.fmsub_d(2, 3, 13, 2)      # K*disc_r - S_min*disc_q
+    a.fmul_d(2, 5, 12)
+    a.ldr_d_sp(3, 144)          # S_min
+    a.fmsub_d(2, 3, 13, 2)
     a.fmax_d(2, 2, 1)
-    a.str_d(2, 10, 0)           # V_eu[0]
-    a.str_d_idx(1, 10, 22)      # V_eu[M]
+    a.str_d(2, 10, 0)
+    a.str_d_idx(1, 10, 22)
     a.b("pde_bc_done")
 
     a.label("pde_bc_call")
-    # Call BCs:
-    # V_am[0] = 0, V_am[M] = max(G[M], S_max*disc_q - K*disc_r)
-    # V_eu[0] = 0, V_eu[M] = max(S_max*disc_q - K*disc_r, 0)
     a.ldr_d_const(1, "zero", 0.0)
     a.str_d(1, 24, 0)
     a.str_d(1, 10, 0)
-    a.ldr_d_sp(3, 136)          # S_max
-    a.fmul_d(2, 3, 13)          # S_max * disc_q
-    a.fmsub_d(2, 9, 12, 2)      # S_max*disc_q - K*disc_r
-    a.fmax_d(2, 2, 1)           # V_eu[M]
+    a.ldr_d_sp(3, 152)          # S_max
+    a.fmul_d(2, 3, 13)
+    a.fmsub_d(2, 5, 12, 2)
+    a.fmax_d(2, 2, 1)
     a.str_d_idx(2, 10, 22)
-    a.ldr_d_idx(4, 27, 22)      # G[M]
-    a.fmax_d(4, 4, 2)           # V_am[M]
+    a.ldr_d_idx(4, 27, 22)
+    a.fmax_d(4, 4, 2)
     a.str_d_idx(4, 24, 22)
 
     a.label("pde_bc_done")
-    # Subtract boundary contributions ONLY from rhs_eu[1] and rhs_eu[M-1] for Thomas solver.
-    # (PSOR uses full V_am[0] and V_am[M] directly in its stencil a*V[i-1] + b*V[i] + c*V[i+1] = rhs_am[i].)
     a.mov_imm64(11, 0x188000)
     a.add_reg(11, 24, 11)       # rhs_am
     a.mov_imm64(12, 0x190000)
@@ -1880,49 +2061,41 @@ def emit_cn_psor_solver(a: Asm):
     a.ldr_d_sp(7, 32)           # c
     a.sub_imm(13, 22, 1)        # M - 1
 
-    # rhs_eu[1] -= a * V_eu[0]
     a.ldr_d(0, 12, 8)
     a.ldr_d(1, 10, 0)
     a.fmsub_d(0, 6, 1, 0)
     a.str_d(0, 12, 8)
-    # rhs_eu[M-1] -= c * V_eu[M]
     a.ldr_d_idx(0, 12, 13)
     a.ldr_d_idx(1, 10, 22)
     a.fmsub_d(0, 7, 1, 0)
     a.str_d_idx(0, 12, 13)
 
-    # 3. PSOR solver on V_am (i = 1 .. M-1)
-    # Registers: d6=a, d7=c, d10=inv_b, d11=omega, d12=tol(1e-12)
-    a.ldr_d_sp(10, 40)          # inv_b
-    a.ldr_d_sp(11, 48)          # omega
-    a.ldr_d_const(12, "psor_tol", 1e-12)
+    # 3. 2-instruction critical-path PSOR solver on V_am (d8=w0, d9=wr, d10=wa, d11=wc, d15=1e-12)
     a.movz(14, 0)               # iter = 0
     a.label("pde_psor_iter")
-    a.cmp_reg(14, 23)           # iter < max_psor_iter
-    a.b_cond(COND_GE, "pde_psor_done")
+    a.cmp_reg(14, 23)
+    a.b_cond(COND_GE, "pde_ret_conv")  # Exhausted max_psor_iter without converging -> EXIT_CONVERGENCE!
     a.add_imm(14, 14, 1)
-    a.ldr_d_const(13, "zero", 0.0)  # d13 = max_diff = 0.0
+    a.ldr_d_const(13, "zero", 0.0)     # max_diff = 0.0
 
-    # Inner sweep: i = 1 .. M-1 (use pointer walk for speed!)
     a.add_imm(15, 24, 8)        # &V_am[1]
     a.add_imm(16, 11, 8)        # &rhs_am[1]
     a.add_imm(17, 27, 8)        # &G[1]
     a.mov(0, 13)                # count = M - 1
-    a.ldr_d(1, 24, 0)           # d1 = V_am[i-1] (carried in register!)
+    a.ldr_d(1, 24, 0)           # d1 = V_am[i-1]
     a.label("pde_psor_sweep")
+    a.ldr_d(4, 15, 0)           # V_old
     a.ldr_d(2, 16, 0)           # rhs[i]
     a.ldr_d(3, 15, 8)           # V_am[i+1]
-    a.ldr_d(4, 15, 0)           # V_old = V_am[i]
     a.ldr_d(5, 17, 0)           # G[i]
-    a.fmsub_d(2, 6, 1, 2)       # rhs - a * V[i-1]
-    a.fmsub_d(2, 7, 3, 2)       # rhs - a * V[i-1] - c * V[i+1]
-    a.fmul_d(2, 2, 10)          # y = (...) * inv_b
-    a.fsub_d(2, 2, 4)           # y - V_old
-    a.fmadd_d(2, 11, 2, 4)      # V_cand = V_old + omega * (y - V_old)
-    a.fmax_d(1, 2, 5)           # V_new = max(V_cand, G[i]) -> becomes V[i-1] for next i!
+    a.fmul_d(0, 4, 8)           # w0 * V_old           (off critical path)
+    a.fmadd_d(0, 2, 9, 0)       # + wr * rhs[i]        (off critical path)
+    a.fmadd_d(0, 3, 11, 0)      # + wc * V_am[i+1]     (off critical path)
+    a.fmadd_d(0, 1, 10, 0)      # + wa * V_am[i-1]     (CRITICAL PATH: 1 FMA)
+    a.fmax_d(1, 0, 5)           # V_new = max(cand, G) (CRITICAL PATH: 1 FMAX)
     a.fsub_d(3, 1, 4)
     a.fabs_d(3, 3)
-    a.fmax_d(13, 13, 3)         # max_diff = max(max_diff, |V_new - V_old|)
+    a.fmax_d(13, 13, 3)         # max_diff (NaN-propagating)
     a.str_d(1, 15, 0)
     a.add_imm(15, 15, 8)
     a.add_imm(16, 16, 8)
@@ -1930,39 +2103,40 @@ def emit_cn_psor_solver(a: Asm):
     a.sub_imm(0, 0, 1)
     a.cbnz(0, "pde_psor_sweep")
 
-    a.fcmp_d(13, 12)            # max_diff < 1e-12?
-    a.b_cond(COND_LT, "pde_psor_done")
+    # Fail fast if max_diff is non-finite (NaN or +-Inf)
+    emit_chk_f64_finite(a, 13, 0, 1, "pde_ret_nonfinite")
+    a.fcmp_d(13, 15)            # max_diff < 1e-12?
+    a.b_cond(COND_MI, "pde_psor_converged")  # Ordered strictly-less-than!
     a.b("pde_psor_iter")
 
-    a.label("pde_psor_done")
-    # Accumulate total_psor_iters
-    a.ldr_x_sp(0, 96)
+    a.label("pde_psor_converged")
+    a.ldr_x_sp(0, 112)
     a.add_reg(0, 0, 14)
-    a.str_x_sp(0, 96)
+    a.str_x_sp(0, 112)
 
-    # 4. NEON .2d Complementarity Residual: max_{i=1..M-1} |min(V_i - G_i, (a*V_{i-1}+b*V_i+c*V_{i+1}-rhs_i)/dt)|
-    a.ldr_q_const(23, "vzero", 0.0, 0.0)  # v23.2d = running max residual
-    a.mov(15, 24)               # &V_am[0]
-    a.add_imm(16, 11, 8)        # &rhs_am[1]
-    a.add_imm(17, 27, 8)        # &G[1]
-    a.mov(0, 13)                # count = M - 1
+    # 4. NEON .2d Complementarity Residual
+    a.ldr_q_const(23, "vzero", 0.0, 0.0)
+    a.mov(15, 24)
+    a.add_imm(16, 11, 8)
+    a.add_imm(17, 27, 8)
+    a.mov(0, 13)
     a.label("pde_res_vec")
     a.cmp_imm(0, 2)
     a.b_cond(COND_LT, "pde_res_tail")
-    a.ldr_q(0, 15, 0)           # V[i-1, i]
-    a.ldur_q(1, 15, 8)          # V[i, i+1]
-    a.ldr_q(2, 15, 16)          # V[i+1, i+2]
-    a.ldur_q(3, 16, 0)          # rhs[i, i+1]
-    a.ldur_q(4, 17, 0)          # G[i, i+1]
-    a.fmul_2d(0, 0, 19)         # a * V[i-1..i]
-    a.fmla_2d(0, 1, 20)         # + b * V[i..i+1]
-    a.fmla_2d(0, 2, 21)         # + c * V[i+1..i+2]
-    a.fsub_2d(0, 0, 3)          # A*V - rhs
-    a.fmul_2d(0, 0, 22)         # r_i = (A*V - rhs) / dt
-    a.fsub_2d(1, 1, 4)          # V_i - G_i
-    a.fmin_2d(0, 1, 0)          # min(V_i - G_i, r_i)
-    a.fabs_2d(0, 0)             # |min(...)|
-    a.fmax_2d(23, 23, 0)        # running max
+    a.ldr_q(0, 15, 0)
+    a.ldur_q(1, 15, 8)
+    a.ldr_q(2, 15, 16)
+    a.ldur_q(3, 16, 0)
+    a.ldur_q(4, 17, 0)
+    a.fmul_2d(0, 0, 19)
+    a.fmla_2d(0, 1, 20)
+    a.fmla_2d(0, 2, 21)
+    a.fsub_2d(0, 0, 3)
+    a.fmul_2d(0, 0, 22)
+    a.fsub_2d(1, 1, 4)
+    a.fmin_2d(0, 1, 0)
+    a.fabs_2d(0, 0)
+    a.fmax_2d(23, 23, 0)
     a.add_imm(15, 15, 16)
     a.add_imm(16, 16, 16)
     a.add_imm(17, 17, 16)
@@ -1970,10 +2144,7 @@ def emit_cn_psor_solver(a: Asm):
     a.b("pde_res_vec")
 
     a.label("pde_res_tail")
-    # Reduce v23.2d to scalar d13 via stack/dup? Wait: store v23 to scratch? Or better:
-    # extract lane 0 and lane 1 by storing q23 to a temp slot? Even simpler:
-    # We have scalar tail + horizontal max! Let's use sp+... wait: we can store q23 at +0x1A8000 (free scratch)!
-    a.mov_imm64(1, 0x1A8000)
+    a.mov_imm64(1, 0x1B0000)
     a.add_reg(1, 24, 1)
     a.str_q(23, 1, 0)
     a.ldr_d(13, 1, 0)
@@ -1986,12 +2157,12 @@ def emit_cn_psor_solver(a: Asm):
     a.ldr_d(2, 15, 16)
     a.ldr_d(3, 16, 0)
     a.ldr_d(4, 17, 0)
-    a.ldr_d_sp(5, 24)           # b
-    a.fmul_d(0, 0, 6)           # a * V[i-1]
-    a.fmadd_d(0, 1, 5, 0)       # + b * V[i]
-    a.fmadd_d(0, 2, 7, 0)       # + c * V[i+1]
+    a.ldr_d_sp(5, 24)
+    a.fmul_d(0, 0, 6)
+    a.fmadd_d(0, 1, 5, 0)
+    a.fmadd_d(0, 2, 7, 0)
     a.fsub_d(0, 0, 3)
-    a.ldr_d_sp(5, 80)           # inv_dt
+    a.ldr_d_sp(5, 96)
     a.fmul_d(0, 0, 5)
     a.fsub_d(1, 1, 4)
     a.fmin_d(0, 1, 0)
@@ -1999,146 +2170,102 @@ def emit_cn_psor_solver(a: Asm):
     a.fmax_d(13, 13, 0)
 
     a.label("pde_res_done")
-    a.ldr_d_sp(0, 88)
+    a.ldr_d_sp(0, 104)
     a.fmax_d(0, 0, 13)
-    a.str_d_sp(0, 88)
+    a.str_d_sp(0, 104)
 
-    # 5. European Thomas tridiagonal solve on V_eu using precomputed c_prime (+0x198000) and d_prime (+0x1A0000)
-    # Forward sweep:
-    #   d_prime[1] = rhs_eu[1] / b
-    #   for i = 2..M-1: d_prime[i] = (rhs_eu[i] - a * d_prime[i-1]) / (b - a * c_prime[i-1])
+    # 5. European Thomas solve using pre-inverted pivots inv_denom (+0x1A8000) — zero divisions!
     a.mov_imm64(0, 0x198000)
     a.add_reg(15, 24, 0)        # c_prime
     a.mov_imm64(0, 0x1A0000)
     a.add_reg(16, 24, 0)        # d_prime
-    a.ldr_d_sp(5, 24)           # b
+    a.mov_imm64(0, 0x1A8000)
+    a.add_reg(17, 24, 0)        # inv_denom
     a.ldr_d(0, 12, 8)           # rhs_eu[1]
-    a.fdiv_d(0, 0, 5)           # d_prime[1]
+    a.ldr_d(3, 17, 8)           # inv_denom[1]
+    a.fmul_d(0, 0, 3)           # d_prime[1]
     a.str_d(0, 16, 8)
     a.movz(1, 2)
     a.label("pde_th_fwd")
-    a.cmp_reg(1, 13)            # i <= M - 1
+    a.cmp_reg(1, 13)
     a.b_cond(COND_GT, "pde_th_bwd_init")
-    a.sub_imm(2, 1, 1)          # i - 1
-    a.ldr_d_idx(3, 15, 2)       # c_prime[i-1]
     a.ldr_d_idx(4, 12, 1)       # rhs_eu[i]
+    a.ldr_d_idx(3, 17, 1)       # inv_denom[i]
     a.fmsub_d(4, 6, 0, 4)       # rhs_eu[i] - a * d_prime[i-1]
-    a.fmsub_d(3, 6, 3, 5)       # b - a * c_prime[i-1]
-    a.fdiv_d(0, 4, 3)           # d_prime[i]
+    a.fmul_d(0, 4, 3)           # * inv_denom[i]
     a.str_d_idx(0, 16, 1)
     a.add_imm(1, 1, 1)
     a.b("pde_th_fwd")
 
-    # Back substitution:
-    #   V_eu[M-1] = d_prime[M-1]
-    #   for i = M-2 down to 1: V_eu[i] = d_prime[i] - c_prime[i] * V_eu[i+1]
     a.label("pde_th_bwd_init")
-    a.str_d_idx(0, 10, 13)      # V_eu[M-1] = d_prime[M-1]
-    a.sub_imm(1, 13, 1)         # i = M - 2
+    a.str_d_idx(0, 10, 13)
+    a.sub_imm(1, 13, 1)
     a.label("pde_th_bwd")
     a.cmp_imm(1, 1)
     a.b_cond(COND_LT, "pde_th_done")
-    a.ldr_d_idx(2, 16, 1)       # d_prime[i]
-    a.ldr_d_idx(3, 15, 1)       # c_prime[i]
-    a.fmsub_d(0, 3, 0, 2)       # d_prime[i] - c_prime[i] * V_eu[i+1]
+    a.ldr_d_idx(2, 16, 1)
+    a.ldr_d_idx(3, 15, 1)
+    a.fmsub_d(0, 3, 0, 2)
     a.str_d_idx(0, 10, 1)
     a.sub_imm(1, 1, 1)
     a.b("pde_th_bwd")
     a.label("pde_th_done")
 
-    # 6. Sample optimal early-exercise boundary S*(t_k) whenever n == N - (next_k * N) // 16
+    # 6. Sample interpolated free boundary S*(t_k)
     a.label("pde_chk_boundary")
-    a.ldr_x_sp(1, 120)          # next_k (signed)
+    a.ldr_x_sp(1, 136)
     a.cmp_imm(1, 0)
     a.b_cond(COND_LT, "pde_next_step")
-    a.mul(2, 1, 21)             # next_k * N
-    a.lsr_imm(2, 2, 4)          # (next_k * N) // 16
-    a.sub_reg(2, 21, 2)         # target_n = N - (next_k * N) // 16
+    a.mul(2, 1, 21)
+    a.lsr_imm(2, 2, 4)
+    a.sub_reg(2, 21, 2)
     a.cmp_reg(25, 2)
     a.b_cond(COND_NE, "pde_next_step")
 
-    # Extract S*(t_k)
-    a.ldr_d_const(14, "zero", 0.0)      # default S* = 0.0
-    a.ldr_d_const(12, "b_tol", 1e-7)
-    a.ldr_x_sp(3, 112)          # opt_type
-    a.cbnz(3, "pde_bnd_call")
+    a.mov(0, 24)                # V_am
+    a.mov(1, 27)                # G
+    a.mov(2, 28)                # S_grid
+    a.mov(3, 22)                # M
+    a.ldr_x_sp(4, 128)          # opt_type
+    a.movz(5, 8)                # stride = 8 bytes
+    a.bl("extract_boundary_strided")
 
-    # Put: scan i = 1..M-1 for largest i where G[i] > 0 and V_am[i] <= G[i] + 1e-7
-    a.movz(4, 1)
-    a.label("pde_bnd_put_loop")
-    a.cmp_reg(4, 13)
-    a.b_cond(COND_GT, "pde_bnd_store")
-    a.ldr_d_idx(0, 27, 4)       # G[i]
-    a.fcmp_d_zero(0)
-    a.b_cond(COND_LE, "pde_bnd_store")
-    a.ldr_d_idx(1, 24, 4)       # V_am[i]
-    a.fsub_d(1, 1, 0)           # V_am[i] - G[i]
-    a.fcmp_d(1, 12)
-    a.b_cond(COND_GT, "pde_bnd_put_next")
-    a.ldr_d_idx(14, 28, 4)      # S_grid[i]
-    a.label("pde_bnd_put_next")
-    a.add_imm(4, 4, 1)
-    a.b("pde_bnd_put_loop")
-
-    # Call: scan i = M-1 down to 1 for smallest i where G[i] > 0 and V_am[i] <= G[i] + 1e-7
-    a.label("pde_bnd_call")
-    a.mov(4, 13)
-    a.label("pde_bnd_call_loop")
-    a.cmp_imm(4, 1)
-    a.b_cond(COND_LT, "pde_bnd_store")
-    a.ldr_d_idx(0, 27, 4)       # G[i]
-    a.fcmp_d_zero(0)
-    a.b_cond(COND_LE, "pde_bnd_store")
-    a.ldr_d_idx(1, 24, 4)
-    a.fsub_d(1, 1, 0)
-    a.fcmp_d(1, 12)
-    a.b_cond(COND_GT, "pde_bnd_call_next")
-    a.ldr_d_idx(14, 28, 4)      # S_grid[i]
-    a.label("pde_bnd_call_next")
-    a.sub_imm(4, 4, 1)
-    a.b("pde_bnd_call_loop")
-
-    a.label("pde_bnd_store")
-    a.ldr_x_sp(1, 120)          # next_k
-    a.lsl_imm(2, 1, 3)          # next_k * 8
-    a.add_imm(2, 2, 64)         # offset in rec_out
+    a.ldr_x_sp(1, 136)
+    a.lsl_imm(2, 1, 3)
+    a.add_imm(2, 2, 64)
     a.add_reg(2, 20, 2)
-    a.str_d(14, 2, 0)
+    a.str_d(0, 2, 0)
     a.sub_imm(1, 1, 1)
-    a.str_x_sp(1, 120)
-    a.b("pde_chk_boundary")     # in case N < 16 maps multiple k to same n
+    a.str_x_sp(1, 136)
+    a.b("pde_chk_boundary")
 
     a.label("pde_next_step")
     a.add_imm(25, 25, 1)
     a.b("pde_time_loop")
 
     a.label("pde_time_done")
-    # Write outputs at i0 = M/2 (x26)
-    a.ldr_d_idx(0, 24, 26)      # am_price
+    a.ldr_d_idx(0, 24, 26)
     a.mov_imm64(1, 0x80000)
     a.add_reg(1, 24, 1)
-    a.ldr_d_idx(1, 1, 26)       # eu_price
-    a.fsub_d(2, 0, 1)           # ee_premium
+    a.ldr_d_idx(1, 1, 26)
+    a.fsub_d(2, 0, 1)
     a.str_d(0, 20, 0)
     a.str_d(1, 20, 8)
     a.str_d(2, 20, 16)
 
-    # Greeks at i0 = M/2
-    a.sub_imm(2, 26, 1)         # i0 - 1
-    a.add_imm(3, 26, 1)         # i0 + 1
-    a.ldr_d_idx(4, 24, 2)       # V_m
-    a.ldr_d_idx(5, 24, 3)       # V_p
-    a.ldr_d_idx(6, 28, 2)       # S_m
-    a.ldr_d_idx(7, 28, 26)      # S_0
-    a.ldr_d_idx(8, 28, 3)       # S_p
+    a.sub_imm(2, 26, 1)
+    a.add_imm(3, 26, 1)
+    a.ldr_d_idx(4, 24, 2)
+    a.ldr_d_idx(5, 24, 3)
+    a.ldr_d_idx(6, 28, 2)
+    a.ldr_d_idx(7, 28, 26)
+    a.ldr_d_idx(8, 28, 3)
 
-    # Delta = (V_p - V_m) / (S_p - S_m)
     a.fsub_d(10, 5, 4)
     a.fsub_d(11, 8, 6)
     a.fdiv_d(10, 10, 11)
     a.str_d(10, 20, 24)
 
-    # Gamma = ((V_p - V_0)/(S_p - S_0) - (V_0 - V_m)/(S_0 - S_m)) / (0.5*(S_p - S_m))
     a.fsub_d(12, 5, 0)
     a.fsub_d(13, 8, 7)
     a.fdiv_d(12, 12, 13)
@@ -2151,23 +2278,780 @@ def emit_cn_psor_solver(a: Asm):
     a.fdiv_d(12, 12, 11)
     a.str_d(12, 20, 32)
 
-    # Theta = -(V^N[i0] - V^{N-1}[i0]) / dt = (V_prev - V_0) / dt
-    a.ldr_d_sp(10, 104)         # V_prev
+    a.ldr_d_sp(10, 120)
     a.fsub_d(10, 10, 0)
-    a.ldr_d_sp(11, 0)           # dt
+    a.ldr_d_sp(11, 0)
     a.fdiv_d(10, 10, 11)
     a.str_d(10, 20, 40)
 
-    # comp_residual & psor_iters_avg
-    a.ldr_d_sp(10, 88)
+    a.ldr_d_sp(10, 104)
     a.str_d(10, 20, 48)
-    a.ldr_x_sp(0, 96)
+    a.ldr_x_sp(0, 112)
     a.ucvtf_d_x(10, 0)
     a.ucvtf_d_x(11, 21)
     a.fdiv_d(10, 10, 11)
     a.str_d(10, 20, 56)
 
-    a.add_sp_imm(31, 160)
+    a.movz(0, EXIT_OK)
+    a.b("pde_exit")
+
+    a.label("pde_ret_nonfinite")
+    a.movz(0, EXIT_NONFINITE)
+    a.b("pde_exit")
+
+    a.label("pde_ret_domain")
+    a.movz(0, EXIT_DOMAIN)
+    a.b("pde_exit")
+
+    a.label("pde_ret_conv")
+    a.movz(0, EXIT_CONVERGENCE)
+
+    a.label("pde_exit")
+    a.add_sp_imm(31, 192)
+    a.ldp_d_post_sp(14, 15, 16)
+    a.ldp_d_post_sp(12, 13, 16)
+    a.ldp_d_post_sp(10, 11, 16)
+    a.ldp_d_post_sp(8, 9, 16)
+    a.ldp_post_sp(27, 28, 16)
+    a.ldp_post_sp(25, 26, 16)
+    a.ldp_post_sp(29, 30, 16)
+    a.ret()
+
+
+def emit_cn_psor_pair_solver(a: Asm):
+    """
+    solve_cn_psor_pair(x19=rec_in_0, x20=rec_out_0, x21=n_steps, x22=m_space, x23=max_psor_iter, x24=scratch_base) -> x0
+
+    Two-contract NEON .2d cross-contract SoA batched Crank-Nicolson PSOR engine:
+      - Lane 0 = contract at [x19 + 0] -> output at [x20 + 0]
+      - Lane 1 = contract at [x19 + 64] -> output at [x20 + 192]
+      - ALL FOUR O(N*M) / O(N*I*M) hot loops run 100% 16-byte-aligned NEON .2d across both contracts:
+        1. RHS assembly (V_am & V_eu)
+        2. 2-op critical-path PSOR projected Gauss-Seidel sweep (fmla.2d + fmax.2d!)
+        3. Complementarity residual
+        4. Pre-inverted Thomas European solve (zero divisions!)
+      - Per-lane convergence tracking, M-matrix validation, NaN fail-fast, and smooth-pasting S*(t_k).
+
+    Scratch layout (each array holds M+1 16-byte .2d pairs, stride 0x10000 = 64 KiB):
+      +0x00000: V_am       +0x10000: V_eu        +0x20000: G          +0x30000: S_grid
+      +0x40000: rhs_am     +0x50000: rhs_eu      +0x60000: c_prime    +0x70000: inv_denom
+      +0x80000: d_prime    +0x90000: state block (x28 = x24 + 0x90000)
+
+    State block offsets from x28:
+      0x00: v_neg_a        0x10: v_two_minus_b   0x20: v_neg_c        0x30: v_a
+      0x40: v_b            0x50: v_c             0x60: v_inv_dt       0x70: v_w0
+      0x80: v_wr           0x90: v_wa            0xA0: v_wc           0xB0: v_dt
+      0xC0: v_max_comp     0xD0: v_prev_center   0xE0: v_tmp          0xF0: S_min
+      0x100: S_max         0x110: K              0x120: r             0x130: q
+      0x140: opt_type[2]   0x150: total_iters[2] 0x160: next_k        0x168: conv0
+      0x170: conv1
+    """
+    a.label("solve_cn_psor_pair")
+    a.stp_pre_sp(29, 30, -16)
+    a.stp_pre_sp(25, 26, -16)
+    a.stp_pre_sp(27, 28, -16)
+    a.stp_d_pre_sp(8, 9, -16)
+    a.stp_d_pre_sp(10, 11, -16)
+    a.stp_d_pre_sp(12, 13, -16)
+    a.stp_d_pre_sp(14, 15, -16)
+
+    a.mov_imm64(0, 0x90000)
+    a.add_reg(28, 24, 0)        # x28 = state block base
+    a.lsr_imm(26, 22, 1)        # x26 = i0 = M / 2
+
+    # Zero state accumulators & both output boundary tails
+    a.ldr_q_const(0, "vzero", 0.0, 0.0)
+    a.str_q(0, 28, 0xC0)        # v_max_comp = [0, 0]
+    a.movz(1, 0)
+    a.str_x(1, 28, 0x150)       # total_iters[0] = 0
+    a.str_x(1, 28, 0x158)       # total_iters[1] = 0
+    a.movz(1, 15)
+    a.str_x(1, 28, 0x160)       # next_k = 15
+
+    a.ldr_d_const(0, "zero", 0.0)
+    a.movz(1, 64)
+    a.label("p2_zero_b")
+    a.cmp_imm(1, REC_OUT_SIZE)
+    a.b_cond(COND_GE, "p2_zero_b_done")
+    a.add_reg(2, 20, 1)
+    a.str_d(0, 2, 0)
+    a.add_imm(2, 2, REC_OUT_SIZE)
+    a.str_d(0, 2, 0)
+    a.add_imm(1, 1, 8)
+    a.b("p2_zero_b")
+    a.label("p2_zero_b_done")
+
+    # Setup loop for lane = 0, 1 (x25 = lane in {0, 1})
+    a.movz(25, 0)
+    a.label("p2_setup_lane")
+    a.cmp_imm(25, 2)
+    a.b_cond(COND_GE, "p2_setup_done")
+    # x27 = rec_in_ptr = x19 + lane * 64
+    a.lsl_imm(0, 25, 6)
+    a.add_reg(27, 19, 0)
+    # x29 = lane * 8 (byte offset within 16-byte pair!)
+    a.lsl_imm(29, 25, 3)
+
+    a.ldr_d(8, 27, 0)           # S0
+    a.ldr_d(9, 27, 8)           # K
+    a.ldr_d(10, 27, 16)         # r
+    a.ldr_d(11, 27, 24)         # q
+    a.ldr_d(12, 27, 32)         # sigma
+    a.ldr_d(13, 27, 40)         # T
+    a.ldr_x(0, 27, 48)          # opt_type
+    a.ldr_d(14, 27, 56)         # omega
+
+    # Store K, r, q, opt_type in state block
+    a.add_reg(1, 28, 29)
+    a.str_d(9, 1, 0x110)
+    a.str_d(10, 1, 0x120)
+    a.str_d(11, 1, 0x130)
+    a.str_x(0, 1, 0x140)
+
+    # dt = T / N, inv_dt = 1 / dt
+    a.ucvtf_d_x(0, 21)
+    a.fdiv_d(15, 13, 0)         # d15 = dt
+    a.str_d(15, 1, 0xB0)
+    a.ldr_d_const(2, "one", 1.0)
+    a.fdiv_d(2, 2, 15)          # inv_dt
+    a.str_d(2, 1, 0x60)
+
+    # L = 6*sig*sqrt(T) + |r-q|*T + 0.5; dx = 2*L/M
+    a.fsqrt_d(0, 13)
+    a.fmul_d(0, 12, 0)
+    a.ldr_d_const(2, "six", 6.0)
+    a.fmul_d(0, 0, 2)
+    a.fsub_d(2, 10, 11)
+    a.fabs_d(2, 2)
+    a.fmadd_d(0, 2, 13, 0)
+    a.ldr_d_const(2, "half", 0.5)
+    a.fadd_d(0, 0, 2)
+    a.fadd_d(0, 0, 0)
+    a.ucvtf_d_x(2, 22)
+    a.fdiv_d(7, 0, 2)           # d7 = dx
+
+    # Compute a, b, c
+    a.fmul_d(0, 12, 12)         # sig2
+    a.ldr_d_const(4, "half", 0.5)
+    a.fmul_d(2, 0, 4)           # 0.5*sig2
+    a.fsub_d(3, 10, 11)         # r - q
+    a.fsub_d(3, 3, 2)           # nu
+    a.fmul_d(5, 7, 7)           # dx^2
+    a.fdiv_d(6, 2, 5)           # 0.5*sig2/dx^2
+    a.fmul_d(2, 3, 4)           # 0.5*nu
+    a.fdiv_d(2, 2, 7)           # 0.5*nu/dx
+    a.fsub_d(3, 6, 2)           # alpha
+    a.fadd_d(2, 6, 2)           # gamma
+    a.fdiv_d(6, 0, 5)
+    a.fadd_d(6, 6, 10)
+    a.fneg_d(6, 6)              # beta
+
+    a.fmul_d(5, 15, 4)          # 0.5*dt
+    a.fneg_d(5, 5)              # -0.5*dt
+    a.fmul_d(3, 5, 3)           # d3 = a
+    a.ldr_d_const(4, "one", 1.0)
+    a.fmadd_d(6, 5, 6, 4)       # d6 = b
+    a.fmul_d(2, 5, 2)           # d2 = c
+
+    # Finiteness + M-matrix / cell-Peclet check
+    emit_chk_f64_finite(a, 7, 0, 2, "p2_ret_nonfinite")
+    emit_chk_f64_finite(a, 3, 0, 2, "p2_ret_nonfinite")
+    emit_chk_f64_finite(a, 6, 0, 2, "p2_ret_nonfinite")
+    emit_chk_f64_finite(a, 2, 0, 2, "p2_ret_nonfinite")
+
+    a.fcmp_d_zero(3)
+    a.b_cond(COND_GT, "p2_ret_domain")
+    a.fcmp_d_zero(2)
+    a.b_cond(COND_GT, "p2_ret_domain")
+    a.fcmp_d_zero(6)
+    a.b_cond(COND_LE, "p2_ret_domain")
+    a.fadd_d(5, 6, 3)
+    a.fadd_d(5, 5, 2)
+    a.fcmp_d_zero(5)
+    a.b_cond(COND_LE, "p2_ret_domain")
+
+    # Store all coefficients for this lane into state block [x28 + x29 + ...]
+    a.add_reg(1, 28, 29)
+    a.str_d(3, 1, 0x30)         # a
+    a.str_d(6, 1, 0x40)         # b
+    a.str_d(2, 1, 0x50)         # c
+    a.fneg_d(0, 3)
+    a.str_d(0, 1, 0x00)         # neg_a
+    a.ldr_d_const(0, "two", 2.0)
+    a.fsub_d(0, 0, 6)
+    a.str_d(0, 1, 0x10)         # two_minus_b
+    a.fneg_d(0, 2)
+    a.str_d(0, 1, 0x20)         # neg_c
+
+    # PSOR weights: w0 = 1 - omega, wr = omega / b, wa = -wr*a, wc = -wr*c
+    a.fsub_d(0, 4, 14)
+    a.str_d(0, 1, 0x70)         # w0
+    a.fdiv_d(5, 14, 6)
+    a.str_d(5, 1, 0x80)         # wr
+    a.fmul_d(0, 5, 3)
+    a.fneg_d(0, 0)
+    a.str_d(0, 1, 0x90)         # wa
+    a.fmul_d(0, 5, 2)
+    a.fneg_d(0, 0)
+    a.str_d(0, 1, 0xA0)         # wc
+
+    # Precompute Thomas c_prime (+0x60000) & inv_denom (+0x70000) for this lane (stride 16)
+    a.mov_imm64(10, 0x60000)
+    a.add_reg(10, 24, 10)
+    a.add_reg(10, 10, 29)       # c_prime + lane*8
+    a.mov_imm64(11, 0x70000)
+    a.add_reg(11, 24, 11)
+    a.add_reg(11, 11, 29)       # inv_denom + lane*8
+    a.fdiv_d(5, 4, 6)           # inv_denom[1] = 1/b
+    a.str_d(5, 11, 16)
+    a.fmul_d(0, 2, 5)           # c_prime[1] = c/b
+    a.str_d(0, 10, 16)
+    a.movz(12, 2)
+    a.sub_imm(13, 22, 1)
+    a.label("p2_th_cp")
+    a.cmp_reg(12, 13)
+    a.b_cond(COND_GT, "p2_th_cp_done")
+    a.fmsub_d(1, 3, 0, 6)       # denom = b - a*c_prime[i-1]
+    a.fdiv_d(5, 4, 1)
+    a.lsl_imm(14, 12, 4)        # i * 16
+    a.add_reg(15, 11, 14)
+    a.str_d(5, 15, 0)
+    a.fmul_d(0, 2, 5)
+    a.add_reg(15, 10, 14)
+    a.str_d(0, 15, 0)
+    a.add_imm(12, 12, 1)
+    a.b("p2_th_cp")
+    a.label("p2_th_cp_done")
+
+    # Build S_grid (+0x30000), G (+0x20000), V_am (+0x00000), V_eu (+0x10000) for this lane!
+    # Keep dx in d14, x0 in d15, K in d9!
+    a.fmov_d(14, 7)             # d14 = dx
+    a.fdiv_d(0, 8, 9)
+    a.bl("log_f64")
+    a.fmov_d(15, 0)             # d15 = x0
+
+    # Keep opt_type in x27 (rec_in no longer needed for this lane)
+    a.ldr_x(27, 27, 48)
+    a.movz(10, 0)               # i = 0..M
+    a.label("p2_grid_loop")
+    a.cmp_reg(10, 22)
+    a.b_cond(COND_GT, "p2_grid_done")
+    a.sub_reg(0, 10, 26)        # i - M/2
+    a.scvtf_d_x(0, 0)
+    a.fmadd_d(0, 0, 14, 15)     # x_i = x0 + (i - M/2)*dx
+    a.bl("exp_f64")
+    a.fmul_d(0, 9, 0)           # S_i = K * exp(x_i)
+    a.lsl_imm(11, 10, 4)        # i * 16
+    a.add_reg(11, 11, 29)       # i * 16 + lane * 8
+    a.mov_imm64(12, 0x30000)
+    a.add_reg(12, 24, 12)
+    a.add_reg(12, 12, 11)
+    a.str_d(0, 12, 0)           # S_grid[i][lane]
+
+    a.cbnz(27, "p2_g_call")
+    a.fsub_d(0, 9, 0)
+    a.b("p2_g_max")
+    a.label("p2_g_call")
+    a.fsub_d(0, 0, 9)
+    a.label("p2_g_max")
+    a.ldr_d_const(1, "zero", 0.0)
+    a.fmax_d(0, 0, 1)
+
+    a.add_reg(12, 24, 11)
+    a.str_d(0, 12, 0)           # V_am[i][lane]
+    a.mov_imm64(12, 0x10000)
+    a.add_reg(12, 24, 12)
+    a.add_reg(12, 12, 11)
+    a.str_d(0, 12, 0)           # V_eu[i][lane]
+    a.mov_imm64(12, 0x20000)
+    a.add_reg(12, 24, 12)
+    a.add_reg(12, 12, 11)
+    a.str_d(0, 12, 0)           # G[i][lane]
+
+    a.add_imm(10, 10, 1)
+    a.b("p2_grid_loop")
+    a.label("p2_grid_done")
+
+    # Save S_min = S_grid[0][lane], S_max = S_grid[M][lane]
+    a.mov_imm64(12, 0x30000)
+    a.add_reg(12, 24, 12)
+    a.add_reg(12, 12, 29)
+    a.ldr_d(0, 12, 0)
+    a.add_reg(1, 28, 29)
+    a.str_d(0, 1, 0xF0)         # S_min[lane]
+    a.lsl_imm(2, 22, 4)
+    a.add_reg(12, 12, 2)
+    a.ldr_d(0, 12, 0)
+    a.str_d(0, 1, 0x100)        # S_max[lane]
+
+    a.add_imm(25, 25, 1)
+    a.b("p2_setup_lane")
+
+    a.label("p2_setup_done")
+    # Load ALL 11 NEON .2d vector constants into v16..v26 ONCE for the entire time loop!
+    # (Preserved across exp_f64 and extract_boundary_strided!)
+    a.ldr_q(16, 28, 0x70)       # v16 = w0
+    a.ldr_q(17, 28, 0x80)       # v17 = wr
+    a.ldr_q(18, 28, 0x90)       # v18 = wa
+    a.ldr_q(19, 28, 0xA0)       # v19 = wc
+    a.ldr_q(20, 28, 0x30)       # v20 = a
+    a.ldr_q(21, 28, 0x40)       # v21 = b
+    a.ldr_q(22, 28, 0x50)       # v22 = c
+    a.ldr_q(23, 28, 0x60)       # v23 = inv_dt
+    a.ldr_q(24, 28, 0x00)       # v24 = neg_a
+    a.ldr_q(25, 28, 0x10)       # v25 = two_minus_b
+    a.ldr_q(26, 28, 0x20)       # v26 = neg_c
+    a.ldr_d_const(15, "psor_tol", 1e-12)
+
+    # Time stepping loop: n = 1 .. N (x25 = n)
+    a.movz(25, 1)
+    a.label("p2_time_loop")
+    a.cmp_reg(25, 21)
+    a.b_cond(COND_GT, "p2_time_done")
+
+    # Save V_am[i0] before final step n == N for Theta
+    a.cmp_reg(25, 21)
+    a.b_cond(COND_NE, "p2_skip_prev")
+    a.lsl_imm(0, 26, 4)         # i0 * 16
+    a.add_reg(0, 24, 0)
+    a.ldr_q(0, 0, 0)
+    a.str_q(0, 28, 0xD0)        # v_prev_center
+    a.label("p2_skip_prev")
+
+    # 1. NEON .2d RHS assembly for BOTH contracts simultaneously (100% 16B aligned!)
+    # Interior i = 1 .. M-1
+    a.mov(10, 24)               # &V_am[0]
+    a.mov_imm64(0, 0x10000)
+    a.add_reg(11, 24, 0)        # &V_eu[0]
+    a.mov_imm64(0, 0x40000)
+    a.add_reg(12, 24, 0)
+    a.add_imm(12, 12, 16)       # &rhs_am[1]
+    a.mov_imm64(0, 0x50000)
+    a.add_reg(13, 24, 0)
+    a.add_imm(13, 13, 16)       # &rhs_eu[1]
+    a.sub_imm(14, 22, 1)        # count = M - 1
+    a.label("p2_rhs_loop")
+    a.ldr_q(0, 10, 0)           # V_am[i-1]
+    a.ldr_q(1, 10, 16)          # V_am[i]
+    a.ldr_q(2, 10, 32)          # V_am[i+1]
+    a.ldr_q(3, 11, 0)           # V_eu[i-1]
+    a.ldr_q(4, 11, 16)          # V_eu[i]
+    a.ldr_q(5, 11, 32)          # V_eu[i+1]
+    a.fmul_2d(0, 0, 24)
+    a.fmul_2d(3, 3, 24)
+    a.fmla_2d(0, 1, 25)
+    a.fmla_2d(3, 4, 25)
+    a.fmla_2d(0, 2, 26)
+    a.fmla_2d(3, 5, 26)
+    a.str_q(0, 12, 0)
+    a.str_q(3, 13, 0)
+    a.add_imm(10, 10, 16)
+    a.add_imm(11, 11, 16)
+    a.add_imm(12, 12, 16)
+    a.add_imm(13, 13, 16)
+    a.sub_imm(14, 14, 1)
+    a.cbnz(14, "p2_rhs_loop")
+
+    # 2. Boundary conditions for lane 0 and lane 1 (x27 = lane in {0, 1})
+    a.movz(27, 0)
+    a.label("p2_bc_lane")
+    a.cmp_imm(27, 2)
+    a.b_cond(COND_GE, "p2_bc_all_done")
+    a.lsl_imm(29, 27, 3)        # lane * 8
+    a.add_reg(10, 28, 29)       # state + lane*8
+
+    a.ucvtf_d_x(0, 25)          # n
+    a.ldr_d(1, 10, 0xB0)        # dt
+    a.fmul_d(14, 0, 1)          # tau
+    a.ldr_d(0, 10, 0x120)       # r
+    a.fneg_d(0, 0)
+    a.fmul_d(0, 0, 14)
+    a.bl("exp_f64")
+    a.fmov_d(12, 0)             # disc_r
+    a.ldr_d(0, 10, 0x130)       # q
+    a.fneg_d(0, 0)
+    a.fmul_d(0, 0, 14)
+    a.bl("exp_f64")
+    a.fmov_d(13, 0)             # disc_q
+
+    a.add_reg(10, 28, 29)       # reload state + lane*8
+    a.ldr_d(8, 10, 0x110)       # K
+    a.ldr_x(0, 10, 0x140)       # opt_type
+
+    # Pointers for V_am (+0), V_eu (+0x10000), G (+0x20000) with lane offset
+    a.add_reg(11, 24, 29)       # V_am[0][lane]
+    a.mov_imm64(1, 0x10000)
+    a.add_reg(12, 24, 1)
+    a.add_reg(12, 12, 29)       # V_eu[0][lane]
+    a.mov_imm64(1, 0x20000)
+    a.add_reg(13, 24, 1)
+    a.add_reg(13, 13, 29)       # G[0][lane]
+    a.lsl_imm(14, 22, 4)        # M * 16
+
+    a.cbnz(0, "p2_bc_call")
+    # Put BCs
+    a.ldr_d(0, 13, 0)           # G[0]
+    a.str_d(0, 11, 0)           # V_am[0] = G[0]
+    a.ldr_d_const(1, "zero", 0.0)
+    a.add_reg(2, 11, 14)
+    a.str_d(1, 2, 0)            # V_am[M] = 0
+    a.fmul_d(2, 8, 12)          # K * disc_r
+    a.ldr_d(3, 10, 0xF0)        # S_min
+    a.fmsub_d(2, 3, 13, 2)
+    a.fmax_d(2, 2, 1)
+    a.str_d(2, 12, 0)           # V_eu[0]
+    a.add_reg(2, 12, 14)
+    a.str_d(1, 2, 0)            # V_eu[M] = 0
+    a.b("p2_bc_lane_next")
+
+    a.label("p2_bc_call")
+    a.ldr_d_const(1, "zero", 0.0)
+    a.str_d(1, 11, 0)           # V_am[0] = 0
+    a.str_d(1, 12, 0)           # V_eu[0] = 0
+    a.ldr_d(3, 10, 0x100)       # S_max
+    a.fmul_d(2, 3, 13)          # S_max * disc_q
+    a.fmsub_d(2, 8, 12, 2)
+    a.fmax_d(2, 2, 1)           # V_eu[M]
+    a.add_reg(4, 12, 14)
+    a.str_d(2, 4, 0)
+    a.add_reg(4, 13, 14)
+    a.ldr_d(4, 4, 0)            # G[M]
+    a.fmax_d(4, 4, 2)           # V_am[M]
+    a.add_reg(5, 11, 14)
+    a.str_d(4, 5, 0)
+
+    a.label("p2_bc_lane_next")
+    a.add_imm(27, 27, 1)
+    a.b("p2_bc_lane")
+
+    a.label("p2_bc_all_done")
+    # Subtract boundary contributions from rhs_eu[1] and rhs_eu[M-1] in NEON .2d!
+    a.mov_imm64(0, 0x10000)
+    a.add_reg(10, 24, 0)        # V_eu
+    a.mov_imm64(0, 0x50000)
+    a.add_reg(11, 24, 0)        # rhs_eu
+    a.ldr_q(0, 11, 16)          # rhs_eu[1]
+    a.ldr_q(1, 10, 0)           # V_eu[0]
+    a.fmls_2d(0, 20, 1)         # rhs_eu[1] -= a * V_eu[0]
+    a.str_q(0, 11, 16)
+
+    a.sub_imm(12, 22, 1)        # M - 1
+    a.lsl_imm(13, 12, 4)        # (M-1)*16
+    a.add_reg(14, 11, 13)
+    a.ldr_q(0, 14, 0)           # rhs_eu[M-1]
+    a.add_reg(15, 10, 13)
+    a.ldr_q(1, 15, 16)          # V_eu[M]
+    a.fmls_2d(0, 22, 1)         # rhs_eu[M-1] -= c * V_eu[M]
+    a.str_q(0, 14, 0)
+
+    # 3. 2-Contract NEON .2d PSOR Projected Gauss-Seidel Sweep!
+    # v16=w0, v17=wr, v18=wa, v19=wc; v1=V_am[i-1]; v13=max_diff_vec
+    a.movz(0, 0)
+    a.str_x(0, 28, 0x168)       # conv0 = 0
+    a.str_x(0, 28, 0x170)       # conv1 = 0
+    a.movz(14, 0)               # iter = 0
+
+    a.mov_imm64(0, 0x40000)
+    a.add_reg(11, 24, 0)        # rhs_am
+    a.mov_imm64(0, 0x20000)
+    a.add_reg(10, 24, 0)        # G
+
+    a.label("p2_psor_iter")
+    a.cmp_reg(14, 23)
+    a.b_cond(COND_GE, "p2_ret_conv")
+    a.add_imm(14, 14, 1)
+    a.ldr_q_const(13, "vzero", 0.0, 0.0)  # v13.2d = max_diff = [0, 0]
+
+    a.add_imm(15, 24, 16)       # &V_am[1]
+    a.add_imm(16, 11, 16)       # &rhs_am[1]
+    a.add_imm(17, 10, 16)       # &G[1]
+    a.mov(0, 12)                # count = M - 1
+    a.ldr_q(1, 24, 0)           # v1 = V_am[0]
+    a.label("p2_psor_sweep")
+    a.ldr_q(4, 15, 0)           # V_old
+    a.ldr_q(2, 16, 0)           # rhs[i]
+    a.ldr_q(3, 15, 16)          # V_am[i+1]
+    a.ldr_q(5, 17, 0)           # G[i]
+    a.fmul_2d(0, 4, 16)         # w0 * V_old           (off critical path)
+    a.fmla_2d(0, 2, 17)         # + wr * rhs[i]        (off critical path)
+    a.fmla_2d(0, 3, 19)         # + wc * V_am[i+1]     (off critical path)
+    a.fmla_2d(0, 1, 18)         # + wa * V_am[i-1]     (CRITICAL PATH: 1 FMA!)
+    a.fmax_2d(1, 0, 5)          # V_new = max(cand, G) (CRITICAL PATH: 1 FMAX!)
+    a.fsub_2d(3, 1, 4)
+    a.fabs_2d(3, 3)
+    a.fmax_2d(13, 13, 3)        # max_diff (NaN-propagating)
+    a.str_q(1, 15, 0)
+    a.add_imm(15, 15, 16)
+    a.add_imm(16, 16, 16)
+    a.add_imm(17, 17, 16)
+    a.sub_imm(0, 0, 1)
+    a.cbnz(0, "p2_psor_sweep")
+
+    # Extract per-lane max_diff via state+0xE0, check 0x7FF finiteness, update conv0/conv1 & iters0/iters1
+    a.str_q(13, 28, 0xE0)
+    a.ldr_d(0, 28, 0xE0)        # max_diff_0
+    a.ldr_d(1, 28, 0xE8)        # max_diff_1
+    emit_chk_f64_finite(a, 0, 2, 3, "p2_ret_nonfinite")
+    emit_chk_f64_finite(a, 1, 2, 3, "p2_ret_nonfinite")
+
+    # Lane 0 convergence check
+    a.ldr_x(2, 28, 0x168)       # conv0
+    a.cbnz(2, "p2_chk_c1")
+    a.ldr_x(3, 28, 0x150)
+    a.add_imm(3, 3, 1)
+    a.str_x(3, 28, 0x150)       # total_iters[0]++
+    a.fcmp_d(0, 15)             # max_diff_0 < 1e-12?
+    a.b_cond(COND_PL, "p2_chk_c1")
+    a.movz(2, 1)
+    a.str_x(2, 28, 0x168)       # conv0 = 1
+
+    # Lane 1 convergence check
+    a.label("p2_chk_c1")
+    a.ldr_x(3, 28, 0x170)       # conv1
+    a.cbnz(3, "p2_chk_both")
+    a.ldr_x(4, 28, 0x158)
+    a.add_imm(4, 4, 1)
+    a.str_x(4, 28, 0x158)       # total_iters[1]++
+    a.fcmp_d(1, 15)             # max_diff_1 < 1e-12?
+    a.b_cond(COND_PL, "p2_chk_both")
+    a.movz(3, 1)
+    a.str_x(3, 28, 0x170)       # conv1 = 1
+
+    a.label("p2_chk_both")
+    a.and_reg(4, 2, 3)          # conv0 & conv1
+    a.cbz(4, "p2_psor_iter")
+
+    # 4. 2-Contract NEON .2d Complementarity Residual (100% 16B aligned!)
+    a.ldr_q(13, 28, 0xC0)       # v_max_comp
+    a.mov(15, 24)               # &V_am[0]
+    a.add_imm(16, 11, 16)       # &rhs_am[1]
+    a.add_imm(17, 10, 16)       # &G[1]
+    a.mov(0, 12)                # count = M - 1
+    a.label("p2_res_loop")
+    a.ldr_q(0, 15, 0)           # V[i-1]
+    a.ldr_q(1, 15, 16)          # V[i]
+    a.ldr_q(2, 15, 32)          # V[i+1]
+    a.ldr_q(3, 16, 0)           # rhs[i]
+    a.ldr_q(4, 17, 0)           # G[i]
+    a.fmul_2d(0, 0, 20)         # a * V[i-1]
+    a.fmla_2d(0, 1, 21)         # + b * V[i]
+    a.fmla_2d(0, 2, 22)         # + c * V[i+1]
+    a.fsub_2d(0, 0, 3)          # A*V - rhs
+    a.fmul_2d(0, 0, 23)         # * inv_dt
+    a.fsub_2d(1, 1, 4)          # V[i] - G[i]
+    a.fmin_2d(0, 1, 0)
+    a.fabs_2d(0, 0)
+    a.fmax_2d(13, 13, 0)
+    a.add_imm(15, 15, 16)
+    a.add_imm(16, 16, 16)
+    a.add_imm(17, 17, 16)
+    a.sub_imm(0, 0, 1)
+    a.cbnz(0, "p2_res_loop")
+    a.str_q(13, 28, 0xC0)
+
+    # 5. 2-Contract NEON .2d Thomas European Solve (pre-inverted pivots, ZERO divisions!)
+    a.mov_imm64(0, 0x50000)
+    a.add_reg(11, 24, 0)        # rhs_eu
+    a.mov_imm64(0, 0x60000)
+    a.add_reg(15, 24, 0)        # c_prime
+    a.mov_imm64(0, 0x70000)
+    a.add_reg(16, 24, 0)        # inv_denom
+    a.mov_imm64(0, 0x80000)
+    a.add_reg(17, 24, 0)        # d_prime
+
+    # d_prime[1] = rhs_eu[1] * inv_denom[1]
+    a.ldr_q(0, 11, 16)
+    a.ldr_q(1, 16, 16)
+    a.fmul_2d(0, 0, 1)
+    a.str_q(0, 17, 16)
+
+    # Forward sweep: i = 2 .. M-1 (walk pointers by +16)
+    a.add_imm(1, 11, 32)        # &rhs_eu[2]
+    a.add_imm(2, 16, 32)        # &inv_denom[2]
+    a.add_imm(3, 17, 32)        # &d_prime[2]
+    a.sub_imm(4, 12, 1)         # count = M - 2
+    a.label("p2_th_fwd")
+    a.ldr_q(1, 1, 0)            # rhs_eu[i]
+    a.ldr_q(2, 2, 0)            # inv_denom[i]
+    a.fmls_2d(1, 20, 0)         # rhs_eu[i] - a * d_prime[i-1]
+    a.fmul_2d(0, 1, 2)          # d_prime[i] = (...) * inv_denom[i]
+    a.str_q(0, 3, 0)
+    a.add_imm(1, 1, 16)
+    a.add_imm(2, 2, 16)
+    a.add_imm(3, 3, 16)
+    a.sub_imm(4, 4, 1)
+    a.cbnz(4, "p2_th_fwd")
+
+    # Back substitution: V_eu[M-1] = d_prime[M-1]; for i = M-2 down to 1
+    a.mov_imm64(5, 0x10000)
+    a.add_reg(5, 24, 5)         # V_eu
+    a.lsl_imm(6, 12, 4)         # (M-1)*16
+    a.add_reg(5, 5, 6)          # &V_eu[M-1]
+    a.str_q(0, 5, 0)
+    a.sub_imm(5, 5, 16)         # &V_eu[M-2]
+    a.add_reg(3, 17, 6)
+    a.sub_imm(3, 3, 16)         # &d_prime[M-2]
+    a.add_reg(2, 15, 6)
+    a.sub_imm(2, 2, 16)         # &c_prime[M-2]
+    a.sub_imm(4, 12, 1)         # count = M - 2
+    a.label("p2_th_bwd")
+    a.ldr_q(1, 3, 0)            # d_prime[i]
+    a.ldr_q(2, 2, 0)            # c_prime[i]
+    a.fmls_2d(1, 2, 0)          # d_prime[i] - c_prime[i] * V_eu[i+1]
+    a.mov_v16b(0, 1)
+    a.str_q(0, 5, 0)
+    a.sub_imm(5, 5, 16)
+    a.sub_imm(3, 3, 16)
+    a.sub_imm(2, 2, 16)
+    a.sub_imm(4, 4, 1)
+    a.cbnz(4, "p2_th_bwd")
+
+    # 6. Sample interpolated free boundary S*(t_k) for BOTH lanes when n == N - (next_k * N)//16
+    a.label("p2_chk_bnd")
+    a.ldr_x(1, 28, 0x160)       # next_k
+    a.cmp_imm(1, 0)
+    a.b_cond(COND_LT, "p2_next_step")
+    a.mul(2, 1, 21)
+    a.lsr_imm(2, 2, 4)
+    a.sub_reg(2, 21, 2)
+    a.cmp_reg(25, 2)
+    a.b_cond(COND_NE, "p2_next_step")
+
+    # Lane 0 boundary
+    a.mov(0, 24)                # V_am + 0
+    a.mov_imm64(1, 0x20000)
+    a.add_reg(1, 24, 1)         # G + 0
+    a.mov_imm64(2, 0x30000)
+    a.add_reg(2, 24, 2)         # S_grid + 0
+    a.mov(3, 22)
+    a.ldr_x(4, 28, 0x140)       # opt_type[0]
+    a.movz(5, 16)               # stride = 16 bytes
+    a.bl("extract_boundary_strided")
+    a.ldr_x(1, 28, 0x160)
+    a.lsl_imm(2, 1, 3)
+    a.add_imm(2, 2, 64)
+    a.add_reg(2, 20, 2)
+    a.str_d(0, 2, 0)
+
+    # Lane 1 boundary
+    a.add_imm(0, 24, 8)         # V_am + 8
+    a.mov_imm64(1, 0x20000)
+    a.add_reg(1, 24, 1)
+    a.add_imm(1, 1, 8)          # G + 8
+    a.mov_imm64(2, 0x30000)
+    a.add_reg(2, 24, 2)
+    a.add_imm(2, 2, 8)          # S_grid + 8
+    a.mov(3, 22)
+    a.ldr_x(4, 28, 0x148)       # opt_type[1]
+    a.movz(5, 16)               # stride = 16 bytes
+    a.bl("extract_boundary_strided")
+    a.ldr_x(1, 28, 0x160)
+    a.lsl_imm(2, 1, 3)
+    a.add_imm(2, 2, 64 + REC_OUT_SIZE)
+    a.add_reg(2, 20, 2)
+    a.str_d(0, 2, 0)
+
+    a.sub_imm(1, 1, 1)
+    a.str_x(1, 28, 0x160)
+    a.b("p2_chk_bnd")
+
+    a.label("p2_next_step")
+    a.add_imm(25, 25, 1)
+    a.b("p2_time_loop")
+
+    # Write final prices, Greeks, residuals, and iters for lane 0 and lane 1
+    a.label("p2_time_done")
+    a.movz(25, 0)
+    a.label("p2_out_lane")
+    a.cmp_imm(25, 2)
+    a.b_cond(COND_GE, "p2_ret_ok")
+    a.lsl_imm(29, 25, 3)        # lane * 8
+    # x27 = rec_out_ptr = x20 + lane * 192
+    a.mov_imm64(0, REC_OUT_SIZE)
+    a.mul(0, 25, 0)
+    a.add_reg(27, 20, 0)
+
+    # Center offsets: i0*16 + lane*8
+    a.lsl_imm(1, 26, 4)
+    a.add_reg(1, 1, 29)
+    a.add_reg(2, 24, 1)
+    a.ldr_d(0, 2, 0)            # V_am[i0]
+    a.mov_imm64(3, 0x10000)
+    a.add_reg(3, 24, 3)
+    a.add_reg(3, 3, 1)
+    a.ldr_d(1, 3, 0)            # V_eu[i0]
+    a.fsub_d(2, 0, 1)           # ee_premium
+    a.str_d(0, 27, 0)
+    a.str_d(1, 27, 8)
+    a.str_d(2, 27, 16)
+
+    # V_m, V_p and S_m, S_c, S_p
+    a.sub_imm(3, 2, 16)         # &V_am[i0-1][lane]
+    a.ldr_d(4, 3, 0)            # V_m
+    a.ldr_d(5, 2, 16)           # V_p
+    a.mov_imm64(3, 0x30000)
+    a.add_reg(3, 24, 3)
+    a.add_reg(3, 3, 1)          # &S_grid[i0][lane]
+    a.sub_imm(4, 3, 16)
+    a.ldr_d(6, 4, 0)            # S_m
+    a.ldr_d(7, 3, 0)            # S_c
+    a.ldr_d(8, 3, 16)           # S_p
+
+    # Delta
+    a.fsub_d(10, 5, 4)
+    a.fsub_d(11, 8, 6)
+    a.fdiv_d(10, 10, 11)
+    a.str_d(10, 27, 24)
+
+    # Gamma
+    a.fsub_d(12, 5, 0)
+    a.fsub_d(13, 8, 7)
+    a.fdiv_d(12, 12, 13)
+    a.fsub_d(13, 0, 4)
+    a.fsub_d(14, 7, 6)
+    a.fdiv_d(13, 13, 14)
+    a.fsub_d(12, 12, 13)
+    a.ldr_d_const(13, "half", 0.5)
+    a.fmul_d(11, 11, 13)
+    a.fdiv_d(12, 12, 11)
+    a.str_d(12, 27, 32)
+
+    # Theta = (V_prev - V_0) / dt
+    a.add_reg(3, 28, 29)
+    a.ldr_d(10, 3, 0xD0)
+    a.fsub_d(10, 10, 0)
+    a.ldr_d(11, 3, 0xB0)
+    a.fdiv_d(10, 10, 11)
+    a.str_d(10, 27, 40)
+
+    # comp_residual & psor_iters_avg
+    a.ldr_d(10, 3, 0xC0)
+    a.str_d(10, 27, 48)
+    a.ldr_x(0, 3, 0x150)
+    a.ucvtf_d_x(10, 0)
+    a.ucvtf_d_x(11, 21)
+    a.fdiv_d(10, 10, 11)
+    a.str_d(10, 27, 56)
+
+    a.add_imm(25, 25, 1)
+    a.b("p2_out_lane")
+
+    a.label("p2_ret_ok")
+    a.movz(0, EXIT_OK)
+    a.b("p2_exit")
+
+    a.label("p2_ret_nonfinite")
+    a.movz(0, EXIT_NONFINITE)
+    a.b("p2_exit")
+
+    a.label("p2_ret_domain")
+    a.movz(0, EXIT_DOMAIN)
+    a.b("p2_exit")
+
+    a.label("p2_ret_conv")
+    a.movz(0, EXIT_CONVERGENCE)
+
+    a.label("p2_exit")
     a.ldp_d_post_sp(14, 15, 16)
     a.ldp_d_post_sp(12, 13, 16)
     a.ldp_d_post_sp(10, 11, 16)
@@ -2198,6 +3082,7 @@ def emit_ulp_probe(a: Asm):
     a.add_imm(1, 1, 8)
     a.b("ulp_zero_tail")
     a.label("ulp_exit")
+    a.movz(0, EXIT_OK)
     a.ldp_post_sp(29, 30, 16)
     a.ret()
 
@@ -2205,24 +3090,17 @@ def emit_ulp_probe(a: Asm):
 def emit_main(a: Asm):
     """
     Entry point (LC_MAIN): x0 = argc, x1 = argv.
-    Strict validation -> alias-safe fd opening -> compute under CNTVCT_EL0 -> clean exit.
+    Strict input validation -> fd-based alias guard -> compute under CNTVCT_EL0
+    -> post-compute IEEE-754 0x7FF output finiteness check -> commit output header -> clean exit.
     """
     a.label("_main")
-    # Allocate stack space for two struct stat64 buffers (144 + 144 = 288 -> 320 bytes aligned 16)
-    # [0..143]   in_stat
-    # [144..287] out_stat
-    # [288]      in_fd
-    # [296]      out_fd
-    # [304]      in_size
-    # [312]      out_size
     a.sub_sp_imm(320)
 
-    # Check argc == 3
     a.cmp_imm(0, 3)
     a.b_cond(COND_NE, "err_args")
 
-    a.ldr_x(19, 1, 8)           # x19 = argv[1] (input path)
-    a.ldr_x(20, 1, 16)          # x20 = argv[2] (output path)
+    a.ldr_x(19, 1, 8)
+    a.ldr_x(20, 1, 16)
 
     # 1. open(in_path, O_RDONLY, 0)
     a.mov(0, 19)
@@ -2231,18 +3109,17 @@ def emit_main(a: Asm):
     a.movz(16, SYS_OPEN)
     a.svc()
     a.b_cond(COND_CS, "err_open_in")
-    a.str_x_sp(0, 288)          # save in_fd
-    a.mov(21, 0)                # x21 = in_fd
+    a.str_x_sp(0, 288)
+    a.mov(21, 0)
 
     # 2. fstat64(in_fd, &in_stat)
     a.mov(0, 21)
-    a.add_sp_imm(1, 0)          # &in_stat
+    a.add_sp_imm(1, 0)
     a.movz(16, SYS_FSTAT64)
     a.svc()
     a.b_cond(COND_CS, "err_open_in")
 
-    # Check in_size >= HEADER_IN_SIZE
-    a.ldr_x_sp(22, OFF_ST_SIZE) # x22 = in_size
+    a.ldr_x_sp(22, OFF_ST_SIZE)
     a.str_x_sp(22, 304)
     a.cmp_imm(22, HEADER_IN_SIZE)
     a.b_cond(COND_LT, "err_header")
@@ -2257,55 +3134,50 @@ def emit_main(a: Asm):
     a.movz(16, SYS_MMAP)
     a.svc()
     a.b_cond(COND_CS, "err_open_in")
-    a.mov(23, 0)                # x23 = in_map ptr
+    a.mov(23, 0)
 
-    # 4. Validate input header (magic, version, mode, n_contracts, exact file size)
-    a.ldr_w(0, 23, 0)           # magic
+    # 4. Validate input header
+    a.ldr_w(0, 23, 0)
     a.mov_imm64(1, MAGIC_IN)
     a.cmp_reg(0, 1)
     a.b_cond(COND_NE, "err_header")
 
-    a.ldr_w(0, 23, 4)           # version
+    a.ldr_w(0, 23, 4)
     a.cmp_imm(0, 1)
     a.b_cond(COND_NE, "err_header")
 
-    a.ldr_w(25, 23, 8)          # x25 = mode
-    a.ldr_w(26, 23, 12)         # x26 = n_contracts
+    a.ldr_w(25, 23, 8)          # mode
+    a.ldr_w(26, 23, 12)         # n_contracts
     a.cbz(26, "err_header")
     a.mov_imm64(1, MAX_CONTRACTS)
     a.cmp_reg(26, 1)
     a.b_cond(COND_HI, "err_header")
 
-    # Exact overflow-free file size check: expected = 32 + n_contracts * 64
-    a.lsl_imm(0, 26, 6)         # n_contracts * 64 (safe: <= 65536*64 = 4 MiB)
+    a.lsl_imm(0, 26, 6)
     a.add_imm(0, 0, HEADER_IN_SIZE)
     a.cmp_reg(0, 22)
     a.b_cond(COND_NE, "err_header")
 
-    # Check flags == 0
     a.ldr_w(0, 23, 28)
     a.cbnz(0, "err_header")
 
-    # Validate mode in {0, 1, 2, 3}
     a.cmp_imm(25, 3)
     a.b_cond(COND_HI, "err_domain")
 
-    # Load n_steps (x27), m_space (x28), max_psor_iter (x29)
     a.ldr_w(27, 23, 16)         # n_steps
     a.ldr_w(28, 23, 20)         # m_space
     a.ldr_w(29, 23, 24)         # max_psor_iter
 
     a.cmp_imm(25, 3)
     a.b_cond(COND_EQ, "val_contracts_start")
-    # Modes 0, 1, 2: validate 2 <= n_steps <= MAX_STEPS
-    a.cmp_imm(27, 2)
+    # Modes 0, 1, 2: strictly require 3 <= n_steps <= MAX_STEPS (guarantees valid Greek stencil!)
+    a.cmp_imm(27, 3)
     a.b_cond(COND_CC, "err_domain")
     a.mov_imm64(1, MAX_STEPS)
     a.cmp_reg(27, 1)
     a.b_cond(COND_HI, "err_domain")
     a.cmp_imm(25, 2)
     a.b_cond(COND_NE, "val_contracts_start")
-    # Mode 2 (PDE): validate 4 <= m_space <= MAX_MSPACE, m_space even, 1 <= max_psor_iter <= 10000
     a.cmp_imm(28, 4)
     a.b_cond(COND_CC, "err_domain")
     a.mov_imm64(1, MAX_MSPACE)
@@ -2319,39 +3191,34 @@ def emit_main(a: Asm):
     a.cmp_reg(29, 1)
     a.b_cond(COND_HI, "err_domain")
 
-    # 5. Validate ALL contract records: strict finiteness (NaN & +-Inf via 0x7FF mask) + domain
+    # 5. Validate ALL contract records: strict finiteness (0x7FF) + domain
     a.label("val_contracts_start")
-    a.add_imm(10, 23, HEADER_IN_SIZE)  # ptr
-    a.mov(11, 26)                      # remaining count
+    a.add_imm(10, 23, HEADER_IN_SIZE)
+    a.mov(11, 26)
     a.mov_imm64(12, 0x7FF0000000000000)
     a.label("val_rec_loop")
     a.cbz(11, "val_rec_done")
-    # Check finiteness on all 7 float64 fields (offsets 0, 8, 16, 24, 32, 40, 56)
     for off in (0, 8, 16, 24, 32, 40, 56):
         a.ldr_x(0, 10, off)
         a.and_reg(0, 0, 12)
         a.cmp_reg(0, 12)
         a.b_cond(COND_EQ, "err_nonfinite")
 
-    # Mode 3 (ULP probe): check K > 0 (x_log > 0) and |S0| <= 700
     a.cmp_imm(25, 3)
     a.b_cond(COND_NE, "val_pricing_domain")
-    a.ldr_d(0, 10, 8)           # x_log
+    a.ldr_d(0, 10, 8)           # x_log > 0
     a.fcmp_d_zero(0)
     a.b_cond(COND_LE, "err_domain")
     a.b("val_rec_next")
 
     a.label("val_pricing_domain")
-    # S0 > 0, K > 0, sigma > 0, T > 0
     for off in (0, 8, 32, 40):
         a.ldr_d(0, 10, off)
         a.fcmp_d_zero(0)
         a.b_cond(COND_LE, "err_domain")
-    # option_type in {0, 1}
     a.ldr_x(0, 10, 48)
     a.cmp_imm(0, 1)
     a.b_cond(COND_HI, "err_domain")
-    # In mode 2: 0 < omega < 2
     a.cmp_imm(25, 2)
     a.b_cond(COND_NE, "val_rec_next")
     a.ldr_d(0, 10, 56)
@@ -2367,21 +3234,20 @@ def emit_main(a: Asm):
     a.b("val_rec_loop")
     a.label("val_rec_done")
 
-    # 6. Open output WITHOUT O_TRUNC, fstat64(out_fd), verify (st_dev, st_ino) != input BEFORE ftruncate!
+    # 6. Open output WITHOUT O_TRUNC, fd-based alias check BEFORE ftruncate
     a.mov(0, 20)
     a.movz(1, O_RDWR_CREAT)
     a.movz(2, 0o644)
     a.movz(16, SYS_OPEN)
     a.svc()
     a.b_cond(COND_CS, "err_output")
-    a.str_x_sp(0, 296)          # out_fd
+    a.str_x_sp(0, 296)
 
-    a.add_sp_imm(1, STAT_SIZE)  # &out_stat
+    a.add_sp_imm(1, STAT_SIZE)
     a.movz(16, SYS_FSTAT64)
     a.svc()
     a.b_cond(COND_CS, "err_output")
 
-    # Compare (in_stat.st_dev == out_stat.st_dev && in_stat.st_ino == out_stat.st_ino)
     a.ldr_w_sp(0, OFF_ST_DEV)
     a.ldr_w_sp(1, STAT_SIZE + OFF_ST_DEV)
     a.cmp_reg(0, 1)
@@ -2392,20 +3258,17 @@ def emit_main(a: Asm):
     a.b_cond(COND_EQ, "err_alias")
 
     a.label("alias_ok")
-    # Compute out_size = 48 + n_contracts * 192 (safe: <= 65536*192 = 12.6 MiB)
     a.mov_imm64(0, REC_OUT_SIZE)
     a.mul(0, 26, 0)
     a.add_imm(0, 0, HEADER_OUT_SIZE)
-    a.str_x_sp(0, 312)          # out_size
+    a.str_x_sp(0, 312)
 
-    # ftruncate(out_fd, out_size)
     a.ldr_x_sp(1, 312)
     a.ldr_x_sp(0, 296)
     a.movz(16, SYS_FTRUNCATE)
     a.svc()
     a.b_cond(COND_CS, "err_output")
 
-    # mmap output MAP_SHARED
     a.movz(0, 0)
     a.ldr_x_sp(1, 312)
     a.movz(2, PROT_RW)
@@ -2415,9 +3278,8 @@ def emit_main(a: Asm):
     a.movz(16, SYS_MMAP)
     a.svc()
     a.b_cond(COND_CS, "err_output")
-    a.mov(20, 0)                # x20 = out_map ptr
+    a.mov(20, 0)
 
-    # Allocate 2 MiB anonymous scratch workspace
     a.movz(0, 0)
     a.mov_imm64(1, SCRATCH_BYTES)
     a.movz(2, PROT_RW)
@@ -2427,14 +3289,11 @@ def emit_main(a: Asm):
     a.movz(16, SYS_MMAP)
     a.svc()
     a.b_cond(COND_CS, "err_output")
-    a.mov(24, 0)                # x24 = scratch_base
+    a.mov(24, 0)
 
-    # Save header fields before dispatching compute loop
-    # Use stack to preserve out_map (already in [?], let's push a small save frame or use x20/x23 carefully):
-    # Wait: solvers expect x19=rec_in, x20=rec_out, x21=n_steps, x22=m_space, x23=max_psor_iter, x24=scratch!
-    # So save out_map_base, in_map_base, mode, n_contracts, t_start on stack (64 more bytes)!
+    # Save dispatch state: [0]=in_map, [8]=out_map, [16]=mode, [24]=n_contracts, [32]=t_start,
+    #                      [40]=rec_in, [48]=rec_out, [56]=remaining
     a.sub_sp_imm(64)
-    # [0]=in_map, [8]=out_map, [16]=mode, [24]=n_contracts, [32]=t_start, [40]=rec_in, [48]=rec_out, [56]=remaining
     a.str_x_sp(23, 0)
     a.str_x_sp(20, 8)
     a.str_x_sp(25, 16)
@@ -2446,12 +3305,10 @@ def emit_main(a: Asm):
     a.str_x_sp(20, 48)
     a.str_x_sp(26, 56)
 
-    # Set solver args: x21 = n_steps, x22 = m_space, x23 = max_psor_iter
     a.mov(21, 27)
     a.mov(22, 28)
     a.mov(23, 29)
 
-    # Start hardware cycle/timer measurement (CNTVCT_EL0) around pure compute kernel!
     a.isb()
     a.mrs_cntvct(0)
     a.str_x_sp(0, 32)
@@ -2469,20 +3326,66 @@ def emit_main(a: Asm):
     a.cmp_imm(1, 2)
     a.b_cond(COND_EQ, "call_mode2")
     a.bl("solve_ulp_probe")
-    a.b("dispatch_next")
+    a.b("dispatch_check_1")
 
     a.label("call_mode0")
     a.bl("solve_crr")
-    a.b("dispatch_next")
+    a.b("dispatch_check_1")
 
     a.label("call_mode1")
     a.bl("solve_trinomial")
-    a.b("dispatch_next")
+    a.b("dispatch_check_1")
 
     a.label("call_mode2")
+    # Pair batching when remaining >= 2!
+    a.cmp_imm(0, 2)
+    a.b_cond(COND_LT, "call_mode2_single")
+    a.bl("solve_cn_psor_pair")
+    a.cbnz(0, "err_from_x0")
+
+    # Post-compute 0x7FF IEEE-754 finiteness check on BOTH output records (48 doubles)
+    a.ldr_x_sp(10, 48)
+    a.movz(11, 48)
+    a.mov_imm64(12, 0x7FF0000000000000)
+    a.label("chk_out2_loop")
+    a.ldr_x(0, 10, 0)
+    a.and_reg(0, 0, 12)
+    a.cmp_reg(0, 12)
+    a.b_cond(COND_EQ, "err_nonfinite")
+    a.add_imm(10, 10, 8)
+    a.sub_imm(11, 11, 1)
+    a.cbnz(11, "chk_out2_loop")
+
+    a.ldr_x_sp(19, 40)
+    a.add_imm(19, 19, 2 * REC_IN_SIZE)
+    a.str_x_sp(19, 40)
+    a.ldr_x_sp(20, 48)
+    a.add_imm(20, 20, 2 * REC_OUT_SIZE)
+    a.str_x_sp(20, 48)
+    a.ldr_x_sp(0, 56)
+    a.sub_imm(0, 0, 2)
+    a.str_x_sp(0, 56)
+    a.b("dispatch_loop")
+
+    a.label("call_mode2_single")
     a.bl("solve_cn_psor")
 
-    a.label("dispatch_next")
+    a.label("dispatch_check_1")
+    a.cbnz(0, "err_from_x0")
+
+    # Post-compute 0x7FF IEEE-754 finiteness check on ALL 24 output doubles!
+    a.ldr_x_sp(10, 48)
+    a.movz(11, 24)
+    a.mov_imm64(12, 0x7FF0000000000000)
+    a.label("chk_out1_loop")
+    a.ldr_x(0, 10, 0)
+    a.and_reg(0, 0, 12)
+    a.cmp_reg(0, 12)
+    a.b_cond(COND_EQ, "err_nonfinite")
+    a.add_imm(10, 10, 8)
+    a.sub_imm(11, 11, 1)
+    a.cbnz(11, "chk_out1_loop")
+
     a.ldr_x_sp(19, 40)
     a.add_imm(19, 19, REC_IN_SIZE)
     a.str_x_sp(19, 40)
@@ -2496,44 +3399,42 @@ def emit_main(a: Asm):
 
     a.label("dispatch_done")
     a.isb()
-    a.mrs_cntvct(0)             # t_end
-    a.ldr_x_sp(1, 32)           # t_start
-    a.sub_reg(2, 0, 1)          # x2 = elapsed_ticks
-    a.mrs_cntfrq(3)             # x3 = live CNTFRQ_EL0
+    a.mrs_cntvct(0)
+    a.ldr_x_sp(1, 32)
+    a.sub_reg(2, 0, 1)
+    a.mrs_cntfrq(3)
 
-    # Overflow-safe ns conversion:
-    # sec = ticks / freq; rem = ticks - sec * freq
-    # ns  = sec * 1_000_000_000 + (rem * 1_000_000_000) / freq
     a.mov_imm64(4, 1_000_000_000)
-    a.udiv(5, 2, 3)             # x5 = sec
-    a.msub(6, 5, 3, 2)          # x6 = rem = ticks - sec * freq
-    a.mul(5, 5, 4)              # sec * 1e9
-    a.mul(6, 6, 4)              # rem * 1e9 (rem < freq <= 1e9, so rem*1e9 < 1e18 < 2^64!)
-    a.udiv(6, 6, 3)             # (rem * 1e9) / freq
-    a.add_reg(5, 5, 6)          # x5 = elapsed_ns
+    a.udiv(5, 2, 3)
+    a.msub(6, 5, 3, 2)
+    a.mul(5, 5, 4)
+    a.mul(6, 6, 4)
+    a.udiv(6, 6, 3)
+    a.add_reg(5, 5, 6)
 
-    # Write output header
-    a.ldr_x_sp(10, 8)           # out_map
+    a.ldr_x_sp(10, 8)
     a.mov_imm64(0, MAGIC_OUT)
     a.str_w(0, 10, 0)
     a.movz(0, 1)
     a.str_w(0, 10, 4)
-    a.ldr_x_sp(0, 16)           # mode
+    a.ldr_x_sp(0, 16)
     a.str_w(0, 10, 8)
-    a.ldr_x_sp(0, 24)           # n_contracts
+    a.ldr_x_sp(0, 24)
     a.str_w(0, 10, 12)
-    a.str_x(2, 10, 16)          # elapsed_ticks
-    a.str_x(3, 10, 24)          # cntfrq_el0
-    a.str_x(5, 10, 32)          # elapsed_ns
+    a.str_x(2, 10, 16)
+    a.str_x(3, 10, 24)
+    a.str_x(5, 10, 32)
     a.movz(0, 0)
-    a.str_x(0, 10, 40)          # reserved
+    a.str_x(0, 10, 40)
 
-    # Clean exit 0
     a.movz(0, EXIT_OK)
     a.movz(16, SYS_EXIT)
     a.svc()
 
-    # Deterministic error exits
+    a.label("err_from_x0")
+    a.movz(16, SYS_EXIT)
+    a.svc()
+
     for name, code in (
         ("err_args", EXIT_ARGS),
         ("err_open_in", EXIT_OPEN_IN),
@@ -2632,9 +3533,11 @@ def main():
     emit_main(a)
     emit_exp_f64(a)
     emit_log_f64(a)
+    emit_boundary_interp(a)
     emit_crr_solver(a)
     emit_trinomial_solver(a)
     emit_cn_psor_solver(a)
+    emit_cn_psor_pair_solver(a)
     emit_ulp_probe(a)
 
     code, const_data, pad_bytes = a.finalize()
