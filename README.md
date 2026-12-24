@@ -202,6 +202,22 @@ bash scripts/verify.sh
 bash scripts/regenerate.sh
 ```
 
+---
+
+## Pure ARM64+NEON vs. Rust / C (LLVM): Does It Make Sense Here?
+
+> **Empirical Verdict (american-silicon):** **Yes for peak single-core kernel speed (`4.63×` faster than matched NEON-C / LLVM) — with standard maintenance caveats.** Largest raw-silicon win in the 66-repo suite (4.63× vs matched NEON-C on CN-PSOR; 1.02–1.07× on trees): LLVM fails to eliminate pointer-aliasing barriers & spills in sequential Gauss-Seidel/PSOR sweeps, whereas hand-pinned register relaxation eliminates memory round-trips. For cross-platform (`x86_64`/Linux), multi-threaded, or team-maintained deployments, zero-dependency Rust (`std::arch::aarch64`) or C (`<arm_neon.h>`) remains the pragmatic default, reserving pure raw ARM64 assembly for this exact inner microkernel.
+
+| Comparison Dimension | Raw ARM64+NEON (this binary) | Matched NEON-C / LLVM (`-O3 -mcpu=native`) | Scalar-C (`-O3` no-vec) | High-Level Baseline |
+| :--- | :--- | :--- | :--- | :--- |
+| **Primary Workload** (`200-Contract SPX CN-PSOR Free-Boundary PDE (M=400, N=200)`) | **`294.27 ms`** (`1.00×`) | `1,362.5 ms` (**`4.63×`**) | `1,359.5 ms` (`4.62×`) | 135,070 ms* (`459.0×` vs Python PSOR (44× CRR, 23× Trin)) |
+| **Binary Footprint & Imports** | **`16,688 B`**, `189` NEON/Q ops, **`0` libc/libm imports** | `33,792 B` (`clang`/LLVM; same backend as `rustc`) | ~`34–51 KiB` (`libm`) | Runtime + packages (`100+ MiB`) |
+| **Portability, Safety & Multi-Core** | macOS Apple Silicon only; manual ABI/register/bounds audit; single-core | Cross-platform (`arm64`/`x86_64`), memory-safe in Rust, trivial `rayon`/`pthread` | Cross-platform; compiler-checked | Cross-platform; rapid prototyping |
+
+*Cross-suite context (66 dual-audited Apple Silicon repos, `n = 62` algorithm-matched NEON-C baselines):* median raw ARM64+NEON vs. matched LLVM NEON-C is **`1.005×`** (IQR `[0.925×, 1.113×]`, geomean `1.025×`; `9` clear wins `>= 1.20×`, `10` modest wins `1.10×–1.19×`, `23` ties `0.95×–1.09×`, `20` LLVM wins `< 0.95×`). Across the program, **85%–95% of the speedup over Python/Stata/SciPy comes from leaving interpreted runtimes, redesigning algorithms, and writing explicit 128-bit NEON vectorization** — all of which Rust or C captures with full portability; pure raw ARM64 machine code pays off selectively in tight register-pressure, bitmask, or branchless sequential microkernels.
+
+---
+
 ## License
 
 MIT License — see [LICENSE](LICENSE).
