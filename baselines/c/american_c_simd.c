@@ -4,7 +4,9 @@
  *
  * Uses explicit AArch64 NEON float64x2_t intrinsics (with portable scalar fallback
  * when not compiling for __aarch64__) implementing the exact same 4-wide unrolled
- * CRR Binomial, Trinomial, and Crank-Nicolson PSOR algorithms as dist/american_arm64.
+ * CRR Binomial, Trinomial, and 2-contract paired NEON .2d Crank-Nicolson PSOR
+ * (precomputed critical-path weights + division-free pre-inverted Thomas pivots)
+ * algorithms as dist/american_arm64.
  */
 
 #include <fcntl.h>
@@ -586,6 +588,351 @@ static int solve_cn_psor_simd(const ContractIn *in, ResultOut *out, uint32_t N, 
     return EXIT_OK;
 }
 
+#if defined(__aarch64__)
+static inline double extract_boundary_interp_strided2(const double *V_am, const double *G,
+                                                      const double *S_grid, uint32_t M,
+                                                      uint64_t opt) {
+    uint32_t i_star = 0;
+    if (opt == 0) {
+        for (uint32_t i = 1; i < M; i++) {
+            size_t idx = (size_t)i * 2u;
+            if (G[idx] <= 0.0) break;
+            if (V_am[idx] - G[idx] <= 1e-10) i_star = i;
+        }
+        if (i_star == 0) return 0.0;
+        if (i_star + 2 <= M) {
+            size_t i1 = (size_t)(i_star + 1u) * 2u;
+            size_t i2 = (size_t)(i_star + 2u) * 2u;
+            double d1 = V_am[i1] - G[i1];
+            double d2 = V_am[i2] - G[i2];
+            double s1 = (d1 > 0.0) ? sqrt(d1) : 0.0;
+            double s2 = (d2 > 0.0) ? sqrt(d2) : 0.0;
+            double frac = 0.5;
+            if (s2 > s1) {
+                frac = 1.0 - s1 / (s2 - s1);
+                if (frac < 0.0) frac = 0.0;
+                if (frac > 1.0) frac = 1.0;
+            }
+            size_t i0 = (size_t)i_star * 2u;
+            return S_grid[i0] + frac * (S_grid[i1] - S_grid[i0]);
+        }
+        return S_grid[(size_t)i_star * 2u];
+    } else {
+        for (int32_t i = (int32_t)M - 1; i >= 1; i--) {
+            size_t idx = (size_t)i * 2u;
+            if (G[idx] <= 0.0) break;
+            if (V_am[idx] - G[idx] <= 1e-10) i_star = (uint32_t)i;
+        }
+        if (i_star == 0) return 0.0;
+        if (i_star >= 2) {
+            size_t i1 = (size_t)(i_star - 1u) * 2u;
+            size_t i2 = (size_t)(i_star - 2u) * 2u;
+            double d1 = V_am[i1] - G[i1];
+            double d2 = V_am[i2] - G[i2];
+            double s1 = (d1 > 0.0) ? sqrt(d1) : 0.0;
+            double s2 = (d2 > 0.0) ? sqrt(d2) : 0.0;
+            double frac = 0.5;
+            if (s2 > s1) {
+                frac = 1.0 - s1 / (s2 - s1);
+                if (frac < 0.0) frac = 0.0;
+                if (frac > 1.0) frac = 1.0;
+            }
+            size_t i0 = (size_t)i_star * 2u;
+            return S_grid[i0] - frac * (S_grid[i0] - S_grid[i1]);
+        }
+        return S_grid[(size_t)i_star * 2u];
+    }
+}
+
+static int run_cn_psor_pair_kernel(
+    const ContractIn *in0, const ContractIn *in1,
+    ResultOut *out0, ResultOut *out1,
+    uint32_t N, uint32_t M, uint32_t max_psor_iter,
+    double *restrict V_am,
+    double *restrict V_eu,
+    double *restrict G,
+    double *restrict S_grid,
+    double *restrict rhs_am,
+    double *restrict rhs_eu,
+    double *restrict c_prime,
+    double *restrict inv_denom,
+    double *restrict d_prime) {
+
+    const ContractIn *ins[2] = { in0, in1 };
+    ResultOut *outs[2] = { out0, out1 };
+    uint32_t i0 = M >> 1;
+
+    double dt_s[2], inv_dt_s[2];
+    double a_s[2], b_s[2], c_s[2];
+    double neg_a_s[2], two_minus_b_s[2], neg_c_s[2];
+    double w0_s[2], wr_s[2], wa_s[2], wc_s[2];
+    double S_min_s[2], S_max_s[2];
+    double K_s[2], r_s[2], q_s[2];
+    uint64_t opt_s[2];
+
+    memset(out0, 0, sizeof(*out0));
+    memset(out1, 0, sizeof(*out1));
+
+    for (int lane = 0; lane < 2; lane++) {
+        const ContractIn *in = ins[lane];
+        double S0 = in->S0, K = in->K, r = in->r, q = in->q, sigma = in->sigma, T = in->T;
+        uint64_t opt = in->option_type;
+        double omega = in->omega;
+        double dt = T / (double)N;
+        double inv_dt = 1.0 / dt;
+        double x0 = log(S0 / K);
+        double L = 6.0 * sigma * sqrt(T) + fabs(r - q) * T + 0.5;
+        double dx = 2.0 * L / (double)M;
+
+        double sig2 = sigma * sigma;
+        double nu = r - q - 0.5 * sig2;
+        double alpha = 0.5 * sig2 / (dx * dx) - 0.5 * nu / dx;
+        double beta = -(sig2 / (dx * dx) + r);
+        double gamma_c = 0.5 * sig2 / (dx * dx) + 0.5 * nu / dx;
+
+        double a = -0.5 * dt * alpha;
+        double b = 1.0 - 0.5 * dt * beta;
+        double c = -0.5 * dt * gamma_c;
+        if (!is_finite_bits(dx) || !is_finite_bits(a) || !is_finite_bits(b) || !is_finite_bits(c)) {
+            return EXIT_NONFINITE;
+        }
+        if (a > 0.0 || c > 0.0 || b <= 0.0 || (b + a + c) <= 0.0) {
+            return EXIT_DOMAIN;
+        }
+
+        dt_s[lane] = dt;
+        inv_dt_s[lane] = inv_dt;
+        a_s[lane] = a;
+        b_s[lane] = b;
+        c_s[lane] = c;
+        neg_a_s[lane] = -a;
+        two_minus_b_s[lane] = 2.0 - b;
+        neg_c_s[lane] = -c;
+
+        double wr = omega / b;
+        w0_s[lane] = 1.0 - omega;
+        wr_s[lane] = wr;
+        wa_s[lane] = -wr * a;
+        wc_s[lane] = -wr * c;
+
+        K_s[lane] = K;
+        r_s[lane] = r;
+        q_s[lane] = q;
+        opt_s[lane] = opt;
+
+        double invd = 1.0 / b;
+        double cp_prev = c * invd;
+        inv_denom[2u + (size_t)lane] = invd;
+        c_prime[2u + (size_t)lane] = cp_prev;
+        for (uint32_t i = 2; i < M; i++) {
+            double denom = b - a * cp_prev;
+            invd = 1.0 / denom;
+            cp_prev = c * invd;
+            inv_denom[(size_t)i * 2u + (size_t)lane] = invd;
+            c_prime[(size_t)i * 2u + (size_t)lane] = cp_prev;
+        }
+
+        for (uint32_t i = 0; i <= M; i++) {
+            double x = x0 + ((int64_t)i - (int64_t)i0) * dx;
+            double S = K * exp(x);
+            double pay = (opt == 0) ? (K - S) : (S - K);
+            double g = (pay > 0.0) ? pay : 0.0;
+            size_t idx = (size_t)i * 2u + (size_t)lane;
+            S_grid[idx] = S;
+            G[idx] = g;
+            V_am[idx] = g;
+            V_eu[idx] = g;
+        }
+        S_min_s[lane] = S_grid[(size_t)lane];
+        S_max_s[lane] = S_grid[(size_t)M * 2u + (size_t)lane];
+    }
+
+    float64x2_t vw0 = vld1q_f64(w0_s);
+    float64x2_t vwr = vld1q_f64(wr_s);
+    float64x2_t vwa = vld1q_f64(wa_s);
+    float64x2_t vwc = vld1q_f64(wc_s);
+    float64x2_t va = vld1q_f64(a_s);
+    float64x2_t vb = vld1q_f64(b_s);
+    float64x2_t vc = vld1q_f64(c_s);
+    float64x2_t vidt = vld1q_f64(inv_dt_s);
+    float64x2_t vna = vld1q_f64(neg_a_s);
+    float64x2_t v2b = vld1q_f64(two_minus_b_s);
+    float64x2_t vnc = vld1q_f64(neg_c_s);
+
+    float64x2_t vmax_comp = vdupq_n_f64(0.0);
+    float64x2_t v_prev_center = vld1q_f64(V_am + (size_t)i0 * 2u);
+    uint64_t total_iters0 = 0;
+    uint64_t total_iters1 = 0;
+    int next_k = 15;
+
+    for (uint32_t n = 1; n <= N; n++) {
+        if (n == N) {
+            v_prev_center = vld1q_f64(V_am + (size_t)i0 * 2u);
+        }
+
+        /* 1. 2-contract NEON .2d RHS assembly */
+        for (uint32_t i = 1; i < M; i++) {
+            size_t o = (size_t)i * 2u;
+            float64x2_t am0 = vld1q_f64(V_am + o - 2u);
+            float64x2_t am1 = vld1q_f64(V_am + o);
+            float64x2_t am2 = vld1q_f64(V_am + o + 2u);
+            vst1q_f64(rhs_am + o, vfmaq_f64(vfmaq_f64(vmulq_f64(am0, vna), am1, v2b), am2, vnc));
+
+            float64x2_t eu0 = vld1q_f64(V_eu + o - 2u);
+            float64x2_t eu1 = vld1q_f64(V_eu + o);
+            float64x2_t eu2 = vld1q_f64(V_eu + o + 2u);
+            vst1q_f64(rhs_eu + o, vfmaq_f64(vfmaq_f64(vmulq_f64(eu0, vna), eu1, v2b), eu2, vnc));
+        }
+
+        /* 2. Boundary conditions for lane 0 and lane 1 */
+        for (int lane = 0; lane < 2; lane++) {
+            double tau = (double)n * dt_s[lane];
+            double disc_r = exp(-r_s[lane] * tau);
+            double disc_q = exp(-q_s[lane] * tau);
+            size_t idx0 = (size_t)lane;
+            size_t idxM = (size_t)M * 2u + (size_t)lane;
+            if (opt_s[lane] == 0) {
+                V_am[idx0] = G[idx0];
+                V_am[idxM] = 0.0;
+                double eu0 = K_s[lane] * disc_r - S_min_s[lane] * disc_q;
+                V_eu[idx0] = (eu0 > 0.0) ? eu0 : 0.0;
+                V_eu[idxM] = 0.0;
+            } else {
+                V_am[idx0] = 0.0;
+                V_eu[idx0] = 0.0;
+                double euM = S_max_s[lane] * disc_q - K_s[lane] * disc_r;
+                double veuM = (euM > 0.0) ? euM : 0.0;
+                V_eu[idxM] = veuM;
+                V_am[idxM] = (G[idxM] > veuM) ? G[idxM] : veuM;
+            }
+        }
+        vst1q_f64(rhs_eu + 2u, vfmsq_f64(vld1q_f64(rhs_eu + 2u), va, vld1q_f64(V_eu)));
+        vst1q_f64(rhs_eu + (size_t)(M - 1u) * 2u,
+                  vfmsq_f64(vld1q_f64(rhs_eu + (size_t)(M - 1u) * 2u), vc, vld1q_f64(V_eu + (size_t)M * 2u)));
+
+        /* 3. 2-contract NEON .2d PSOR sweep (2-op loop-carried critical path: fmla + fmax) */
+        int conv0 = 0;
+        int conv1 = 0;
+        for (uint32_t it = 0; it < max_psor_iter; it++) {
+            float64x2_t vmax_diff = vdupq_n_f64(0.0);
+            float64x2_t v_prev = vld1q_f64(V_am);
+            for (uint32_t j = 1; j < M; j++) {
+                size_t o = (size_t)j * 2u;
+                float64x2_t v_old = vld1q_f64(V_am + o);
+                float64x2_t base = vfmaq_f64(
+                    vfmaq_f64(vmulq_f64(v_old, vw0), vld1q_f64(rhs_am + o), vwr),
+                    vld1q_f64(V_am + o + 2u), vwc);
+                float64x2_t cand = vfmaq_f64(base, v_prev, vwa);
+                float64x2_t v_new = vmaxq_f64(cand, vld1q_f64(G + o));
+                float64x2_t diff = vabsq_f64(vsubq_f64(v_new, v_old));
+                vmax_diff = vmaxq_f64(vmax_diff, diff);
+                vst1q_f64(V_am + o, v_new);
+                v_prev = v_new;
+            }
+            double md0 = vgetq_lane_f64(vmax_diff, 0);
+            double md1 = vgetq_lane_f64(vmax_diff, 1);
+            if (!is_finite_bits(md0) || !is_finite_bits(md1)) {
+                return EXIT_NONFINITE;
+            }
+            if (!conv0) {
+                total_iters0++;
+                if (md0 < 1e-12) conv0 = 1;
+            }
+            if (!conv1) {
+                total_iters1++;
+                if (md1 < 1e-12) conv1 = 1;
+            }
+            if (conv0 && conv1) break;
+        }
+        if (!(conv0 && conv1)) {
+            return EXIT_CONVERGENCE;
+        }
+
+        /* 4. 2-contract NEON .2d complementarity residual */
+        for (uint32_t i = 1; i < M; i++) {
+            size_t o = (size_t)i * 2u;
+            float64x2_t v0 = vld1q_f64(V_am + o - 2u);
+            float64x2_t v1 = vld1q_f64(V_am + o);
+            float64x2_t v2 = vld1q_f64(V_am + o + 2u);
+            float64x2_t ri = vmulq_f64(
+                vsubq_f64(vfmaq_f64(vfmaq_f64(vmulq_f64(v0, va), v1, vb), v2, vc), vld1q_f64(rhs_am + o)),
+                vidt);
+            float64x2_t m = vabsq_f64(vminq_f64(vsubq_f64(v1, vld1q_f64(G + o)), ri));
+            vmax_comp = vmaxq_f64(vmax_comp, m);
+        }
+
+        /* 5. 2-contract NEON .2d division-free Thomas European solve */
+        float64x2_t dp_prev = vmulq_f64(vld1q_f64(rhs_eu + 2u), vld1q_f64(inv_denom + 2u));
+        vst1q_f64(d_prime + 2u, dp_prev);
+        for (uint32_t j = 2; j < M; j++) {
+            size_t o = (size_t)j * 2u;
+            dp_prev = vmulq_f64(vfmsq_f64(vld1q_f64(rhs_eu + o), va, dp_prev), vld1q_f64(inv_denom + o));
+            vst1q_f64(d_prime + o, dp_prev);
+        }
+        float64x2_t veu_next = dp_prev;
+        vst1q_f64(V_eu + (size_t)(M - 1u) * 2u, veu_next);
+        for (int32_t j = (int32_t)M - 2; j >= 1; j--) {
+            size_t o = (size_t)j * 2u;
+            veu_next = vfmsq_f64(vld1q_f64(d_prime + o), vld1q_f64(c_prime + o), veu_next);
+            vst1q_f64(V_eu + o, veu_next);
+        }
+
+        /* 6. Sample interpolated free boundary S*(t_k) */
+        while (next_k >= 0 && n == (N - ((uint32_t)next_k * N) / 16u)) {
+            out0->boundary[next_k] = extract_boundary_interp_strided2(V_am, G, S_grid, M, opt_s[0]);
+            out1->boundary[next_k] = extract_boundary_interp_strided2(V_am + 1, G + 1, S_grid + 1, M, opt_s[1]);
+            next_k--;
+        }
+    }
+
+    double comp_s[2], vprev_s[2];
+    vst1q_f64(comp_s, vmax_comp);
+    vst1q_f64(vprev_s, v_prev_center);
+    uint64_t iters_s[2] = { total_iters0, total_iters1 };
+
+    for (int lane = 0; lane < 2; lane++) {
+        ResultOut *out = outs[lane];
+        size_t ic = (size_t)i0 * 2u + (size_t)lane;
+        size_t im = (size_t)(i0 - 1u) * 2u + (size_t)lane;
+        size_t ip = (size_t)(i0 + 1u) * 2u + (size_t)lane;
+
+        double vam_c = V_am[ic];
+        double veu_c = V_eu[ic];
+        out->am_price = vam_c;
+        out->eu_price = veu_c;
+        out->ee_premium = vam_c - veu_c;
+
+        double Sm = S_grid[im], S_c = S_grid[ic], Sp = S_grid[ip];
+        double Vm = V_am[im], Vp = V_am[ip];
+        out->delta = (Vp - Vm) / (Sp - Sm);
+        out->gamma = ((Vp - vam_c) / (Sp - S_c) - (vam_c - Vm) / (S_c - Sm)) / (0.5 * (Sp - Sm));
+        out->theta = (vprev_s[lane] - vam_c) / dt_s[lane];
+        out->comp_residual = comp_s[lane];
+        out->psor_iters_avg = (double)iters_s[lane] / (double)N;
+    }
+    return EXIT_OK;
+}
+
+static int solve_cn_psor_pair_simd(const ContractIn *in0, const ContractIn *in1,
+                                   ResultOut *out0, ResultOut *out1,
+                                   uint32_t N, uint32_t M, uint32_t max_psor_iter,
+                                   double *scratch) {
+    /* 64-byte aligned contiguous AoS 2-contract layout inside 2 MiB mmap scratch arena */
+    size_t stride_d = (((size_t)(M + 1u) + 3u) & ~(size_t)3u) * 2u;
+    return run_cn_psor_pair_kernel(
+        in0, in1, out0, out1, N, M, max_psor_iter,
+        scratch + 0 * stride_d,
+        scratch + 1 * stride_d,
+        scratch + 2 * stride_d,
+        scratch + 3 * stride_d,
+        scratch + 4 * stride_d,
+        scratch + 5 * stride_d,
+        scratch + 6 * stride_d,
+        scratch + 7 * stride_d,
+        scratch + 8 * stride_d);
+}
+#endif
+
 int main(int argc, char **argv) {
     if (argc != 3) return EXIT_ARGS;
 
@@ -653,22 +1000,40 @@ int main(int argc, char **argv) {
     ResultOut *outs = (ResultOut *)((uint8_t *)out_map + sizeof(HeaderOut));
 
     uint64_t t0 = read_timer_ticks();
-    for (uint32_t i = 0; i < hdr->n_contracts; i++) {
-        int rc = EXIT_OK;
-        if (hdr->mode == 0) {
-            rc = solve_crr_simd(&recs[i], &outs[i], hdr->n_steps, buf0, buf1, buf2, buf3);
-        } else if (hdr->mode == 1) {
-            rc = solve_trinomial_simd(&recs[i], &outs[i], hdr->n_steps, buf0, buf1, buf2);
-        } else if (hdr->mode == 2) {
-            rc = solve_cn_psor_simd(&recs[i], &outs[i], hdr->n_steps, hdr->m_space, hdr->max_psor_iter,
-                                    buf0, buf1, buf2, buf3, buf3 + 4096, buf3 + 8192, buf3 + 12288, buf3 + 16384);
-        } else {
-            memset(&outs[i], 0, sizeof(ResultOut));
-            outs[i].am_price = exp(recs[i].S0);
-            outs[i].eu_price = log(recs[i].K);
+    if (hdr->mode == 2) {
+        uint32_t i = 0;
+#if defined(__aarch64__)
+        for (; i + 1 < hdr->n_contracts; i += 2) {
+            int rc = solve_cn_psor_pair_simd(&recs[i], &recs[i + 1], &outs[i], &outs[i + 1],
+                                             hdr->n_steps, hdr->m_space, hdr->max_psor_iter,
+                                             scratch);
+            if (rc != EXIT_OK) return rc;
+            if (!check_output_finite(&outs[i]) || !check_output_finite(&outs[i + 1])) {
+                return EXIT_NONFINITE;
+            }
         }
-        if (rc != EXIT_OK) return rc;
-        if (!check_output_finite(&outs[i])) return EXIT_NONFINITE;
+#endif
+        for (; i < hdr->n_contracts; i++) {
+            int rc = solve_cn_psor_simd(&recs[i], &outs[i], hdr->n_steps, hdr->m_space, hdr->max_psor_iter,
+                                        buf0, buf1, buf2, buf3, buf3 + 4096, buf3 + 8192, buf3 + 12288, buf3 + 16384);
+            if (rc != EXIT_OK) return rc;
+            if (!check_output_finite(&outs[i])) return EXIT_NONFINITE;
+        }
+    } else {
+        for (uint32_t i = 0; i < hdr->n_contracts; i++) {
+            int rc = EXIT_OK;
+            if (hdr->mode == 0) {
+                rc = solve_crr_simd(&recs[i], &outs[i], hdr->n_steps, buf0, buf1, buf2, buf3);
+            } else if (hdr->mode == 1) {
+                rc = solve_trinomial_simd(&recs[i], &outs[i], hdr->n_steps, buf0, buf1, buf2);
+            } else {
+                memset(&outs[i], 0, sizeof(ResultOut));
+                outs[i].am_price = exp(recs[i].S0);
+                outs[i].eu_price = log(recs[i].K);
+            }
+            if (rc != EXIT_OK) return rc;
+            if (!check_output_finite(&outs[i])) return EXIT_NONFINITE;
+        }
     }
     uint64_t t1 = read_timer_ticks();
     uint64_t freq = read_timer_freq();
